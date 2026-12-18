@@ -249,7 +249,8 @@ import {
 import { wrapSpokenInput } from "./voice-config.js";
 import { ProjectIconReader, ProjectIconStore } from "../utils/project-custom-icon.js";
 import { VoiceSessions } from "./session/voice/index.js";
-import { resolveMuseLiveConfig } from "./session/voice/muse-live.js";
+import { resolveMuseLiveConfig, type MuseAgentSignal } from "./session/voice/muse-live.js";
+import { lastAssistantMessageText } from "./agent/assistant-message.js";
 import type { AgentTaskResult, MuseTranscriptEntry } from "./session/voice/muse-live-core.js";
 import { describeAgentActivity, type AgentContextSnapshot } from "./session/voice/muse-context.js";
 import { CheckoutSession } from "./session/checkout/checkout-session.js";
@@ -2316,12 +2317,23 @@ export class Session {
     return {
       config,
       readContext: (agentId: string) => this.readMuseContext(agentId),
-      watchAgent: (agentId: string, listener: (line: string, endsTurn: boolean) => void) =>
+      readLastReply: async (agentId: string) => {
+        const page = await this.agentManager.fetchTimeline(agentId, {
+          limit: 64,
+          direction: "tail",
+        });
+        return lastAssistantMessageText(page.rows);
+      },
+      watchAgent: (agentId: string, listener: (signal: MuseAgentSignal) => void) =>
         this.agentManager.subscribe(
           (event) => {
             if (event.type !== "agent_stream" || event.agentId !== agentId) return;
+            if (event.event.type === "turn_completed") {
+              listener({ kind: "turn_ended" });
+              return;
+            }
             const line = describeAgentActivity(event.event);
-            if (line) listener(line, event.event.type === "turn_completed");
+            if (line) listener({ kind: "progress", line });
           },
           { agentId, replayState: false },
         ),
@@ -2334,12 +2346,11 @@ export class Session {
 
   /** Spoken turns go to the timeline as notices, which the agent's provider never sees. */
   private async recordVoiceTranscript(agentId: string, entry: MuseTranscriptEntry): Promise<void> {
-    const speaker = entry.speaker === "user" ? "你" : "助手";
-    const suffix = entry.interrupted ? "（被打断）" : "";
     await this.agentManager.appendTimelineItem(agentId, {
       type: "notification",
       level: "info",
-      message: `${speaker}：${entry.text}${suffix}`,
+      message: entry.interrupted ? `${entry.text}（被打断）` : entry.text,
+      voiceTranscript: { speaker: entry.speaker },
     });
   }
 

@@ -469,6 +469,8 @@ export type AgentTimelineItem =
       type: "notification";
       level: "info" | "warning" | "error";
       message: string;
+      /** A spoken turn from a voice call; shown as conversation, never sent to the provider. */
+      voiceTranscript?: { speaker: "user" | "assistant" };
     }
   | CompactionTimelineItem
   | PluginTimelineItem

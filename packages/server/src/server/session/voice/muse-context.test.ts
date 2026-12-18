@@ -3,6 +3,7 @@ import type { AgentTimelineItem } from "../../agent/agent-sdk-types.js";
 import {
   buildPreseededHistory,
   describeAgentActivity,
+  describeToolCall,
   formatBriefingBackground,
   formatContextAnswer,
   type AgentContextSnapshot,
@@ -141,6 +142,23 @@ describe("formatContextAnswer", () => {
   });
 });
 
+describe("describeToolCall", () => {
+  it("never reads out an unknown tool's name", () => {
+    const tool = (name: string): AgentTimelineItem => ({
+      type: "tool_call",
+      callId: name,
+      name,
+      status: "running",
+      error: null,
+      detail: { type: "unknown", input: null, output: null },
+    });
+    expect(describeToolCall(tool("background_bash_start") as never)).toBe("在后台启动任务");
+    expect(describeToolCall(tool("background-bash-result") as never)).toBe("查看后台任务的结果");
+    expect(describeToolCall(tool("exec_command") as never)).toBe("运行一个命令");
+    expect(describeToolCall(tool("mcp__linear__create_issue") as never)).toBe("处理一个步骤");
+  });
+});
+
 describe("describeAgentActivity", () => {
   it("reports tool steps, turn boundaries and permission requests, and skips the rest", () => {
     expect(
@@ -149,10 +167,9 @@ describe("describeAgentActivity", () => {
         provider: "claude",
         item: shell("c1", "npm test", "running"),
       }),
-    ).toBe("开始运行命令 npm test");
-    expect(describeAgentActivity({ type: "turn_completed", provider: "claude" })).toBe(
-      "这一轮做完了",
-    );
+    ).toBe("正在运行命令 npm test");
+    // A finished turn is spoken, not synced.
+    expect(describeAgentActivity({ type: "turn_completed", provider: "claude" })).toBeNull();
     expect(
       describeAgentActivity({
         type: "permission_requested",

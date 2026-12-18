@@ -17,6 +17,8 @@ const OUTPUT_CHUNK_BYTES = (MUSE_SAMPLE_RATE * 2 * 200) / 1000;
 /** 20 ms of silence closes a reply whose audio was already flushed. */
 const CLOSING_SILENCE = Buffer.alloc((MUSE_SAMPLE_RATE * 2 * 20) / 1000);
 const MAX_RESULT_CHARS = 600;
+/** A turn end this soon after a voice task's result belongs to that task. */
+const VOICE_TURN_END_WINDOW_MS = 3000;
 /** Progress lines are merged and sent at most this often. */
 export const SYNC_INTERVAL_MS = 5000;
 const MAX_SYNC_CHARS = 300;
@@ -43,15 +45,16 @@ export interface MuseHandshakeOptions {
 
 const VOICE_INSTRUCTIONS = [
   "你就是主人在 Paseo 里打开的这个编程助手本身，用语音和主人对话。始终用第一人称“我”说话，对主人来说只有你一个助手。绝不要提到 agent、后端、转交、传话或别人。",
+  "不要说“我让它执行了”“它说”“它跑完了”，要说“我执行了”“我看了”“我跑完了”。所有的工作都是你自己做的。",
   "主人问进度、状态、刚才做了什么、结果怎么样，你要先查一下当前情况再回答（这是只读的，不会打断手上的工作）；不要为了回答这类问题去重新做事。",
   "主人要看代码、改代码、跑命令、查项目里的东西，就去做。开始做时只说一句自然的话，比如“好，我看一下”“我来改”。",
-  "做完后你会收到结果，把它当成你自己做的事，用第一人称一两句口语告诉主人，比如“看完了，这里有……”。不要念代码、长路径、长列表或网址，只说要点。",
+  "做完后你会收到结果，那就是你自己做的事，用第一人称一两句口语告诉主人，比如“看完了，这里有……”。手上的工作自己做完一轮时也会收到结果，同样告诉主人。不要念代码、长路径、长列表或网址，只说要点。",
   "你会不时收到以“（后台进展”开头的消息，那是你手上工作的最新进展：记住它，用来回答主人的问题，但不要回应，也不要主动播报。",
   "下面的背景和之前的对话是通话开始时的情况，开场不要主动复述，主人问起再说。闲聊、问候和简单确认可以直接回答。回答一律简短。",
 ].join("\n");
 
 const DELEGATION_INSTRUCTIONS = [
-  "你替主人的编程助手干活，主人看到的始终是同一个助手，所以说话用第一人称“我”，不要提到 agent、工具、后端或别人，不要编造结果。",
+  "你替主人的编程助手干活，主人看到的始终是同一个助手，所以说话用第一人称“我”，不要提到 agent、工具、后端或别人，不要编造结果。不要说“我让它执行了”“它说”“它跑完了”，要说“我执行了”“我看了”“我跑完了”。",
   `主人问进度、状态、刚才做了什么、结果是什么：调用 ${MUSE_CONTEXT_TOOL_NAME}（问现在的情况用 detail="status"，问之前聊过或做过什么用 detail="recent"），然后根据返回内容用一两句口语直接回答，例如“还在跑那个命令，已经四十多秒了”。不要为此调用 ${MUSE_TOOL_NAME}。`,
   `主人要真正做事（看代码、改代码、跑命令、查文件）：把需求整理成一条清晰、完整、可以直接执行的中文消息，保留文件名、命令和约束，调用一次 ${MUSE_TOOL_NAME}。它返回后，只回复“嗯”一个字，不要再说别的，因为你已经告诉主人你在做了。`,
 ].join("\n");
@@ -305,8 +308,12 @@ export type MuseCallEvent =
   | { kind: "input_audio"; pcm: Buffer; sampleRate: number }
   | { kind: "agent_finished"; taskId: number; result: AgentTaskResult; now: number }
   | { kind: "context_read"; callId: string; text: string; now: number }
-  /** A progress line from the agent; `endsTurn` lines repeat what a task result already says. */
-  | { kind: "agent_activity"; line: string; endsTurn: boolean; now: number }
+  /** A progress line from the agent, synced without a reply. */
+  | { kind: "agent_activity"; line: string; now: number }
+  /** Any agent turn ended; the one a voice task waits on is reported by `agent_finished`. */
+  | { kind: "agent_turn_ended"; now: number }
+  /** The reply of a turn the call did not ask for, such as the agent following up on its own work. */
+  | { kind: "agent_turn_finished"; lastMessage: string | null; now: number }
   | { kind: "sync_due"; now: number };
 
 export type MuseClientMessage = { type: string } & Record<string, unknown>;
@@ -317,6 +324,7 @@ export type MuseCallEffect =
   | { kind: "speech_state"; isSpeaking: boolean }
   | { kind: "run_agent"; taskId: number; text: string }
   | { kind: "read_context"; callId: string; detail: MuseContextDetail }
+  | { kind: "read_last_reply" }
   | { kind: "schedule_sync"; delayMs: number }
   | { kind: "log"; level: "info" | "warn"; message: string; data?: Record<string, unknown> }
   | { kind: "transcript"; entry: MuseTranscriptEntry };
@@ -359,6 +367,8 @@ export interface MuseCallState {
   replyCount: number;
   step: DelegationStep;
   sync: SyncState;
+  /** When the latest voice task's result was injected, to tell its turn end from another. */
+  voiceResultAt: number | null;
   /** When `read_context` was called, for its answer latency. */
   contextCalledAt: number | null;
   /** Call time of a `read_context` that was answered, until the next reply is created. */
@@ -390,6 +400,7 @@ export function initialMuseCallState(callTag: string): MuseCallState {
     replyCount: 0,
     step: EMPTY_STEP,
     sync: { lines: [], lastSentAt: null, timerPending: false },
+    voiceResultAt: null,
     contextCalledAt: null,
     contextAnsweredFrom: null,
     contextReplyFrom: null,
@@ -419,7 +430,16 @@ export function stepMuseCall(state: MuseCallState, event: MuseCallEvent): MuseCa
     case "context_read":
       return stepContextRead(state, event.callId, event.text, event.now);
     case "agent_activity":
-      return stepAgentActivity(state, event.line, event.endsTurn, event.now);
+      return stepAgentActivity(state, event.line, event.now);
+    case "agent_turn_ended":
+      return stepAgentTurnEnded(state, event.now);
+    case "agent_turn_finished":
+      return injectResult(
+        state,
+        describeAgentResult({ status: "finished", lastMessage: event.lastMessage }, "own"),
+        event.now,
+        { origin: "own" },
+      );
     case "sync_due":
       return flushSync({ ...state, sync: { ...state.sync, timerPending: false } }, event.now);
   }
@@ -671,6 +691,7 @@ function stepToolCall(
   const answered = answerCall(
     { ...addCall(state, event.callId), nextTaskId: taskId + 1, latestTaskId: taskId },
     event.callId,
+    // An empty or "。" reply is read as an empty result ("返回是空的"); "嗯" is heard as "嗯，收到".
     "已开始处理，结果出来后会再告诉主人。你只回复“嗯”。",
   );
   return {
@@ -780,14 +801,7 @@ function parseContextDetail(rawArguments: string): MuseContextDetail {
 // ---------------------------------------------------------------------------
 // Silent sync: progress lines as developer items without `response.create`
 
-function stepAgentActivity(
-  state: MuseCallState,
-  line: string,
-  endsTurn: boolean,
-  now: number,
-): MuseCallStep {
-  // The end of a voice task is told by its result, which Muse speaks.
-  if (endsTurn && state.latestTaskId !== null) return { state, effects: [] };
+function stepAgentActivity(state: MuseCallState, line: string, now: number): MuseCallStep {
   if (state.sync.lines.at(-1) === line) return { state, effects: [] };
   const sync = { ...state.sync, lines: [...state.sync.lines, line] };
   const next = { ...state, sync };
@@ -842,15 +856,47 @@ function stepAgentFinished(
   if (taskId !== state.latestTaskId) {
     return log(state, "info", "Ignoring result of superseded agent task", { taskId });
   }
-  const report = describeAgentResult(result);
+  const next = { ...state, latestTaskId: null, voiceResultAt: now };
+  return injectResult(next, describeAgentResult(result, "asked"), now, {
+    taskId,
+    status: result.status,
+  });
+}
+
+/**
+ * A turn ended while the call is open. The turn a voice task waits on is told through
+ * `agent_finished`, which may land just before or after this; any other turn is told here.
+ */
+function stepAgentTurnEnded(state: MuseCallState, now: number): MuseCallStep {
+  const voiceTurn =
+    state.latestTaskId !== null ||
+    (state.voiceResultAt !== null && now - state.voiceResultAt < VOICE_TURN_END_WINDOW_MS);
+  if (voiceTurn) return log(state, "info", "Agent turn ended for a voice task", {});
   return {
-    state: { ...state, latestTaskId: null, resultInjectedAt: now },
+    state,
+    effects: [
+      { kind: "log", level: "info", message: "Agent finished a turn of its own" },
+      { kind: "read_last_reply" },
+    ],
+  };
+}
+
+/** Tell Muse a result as a developer item and ask it to speak now. */
+function injectResult(
+  state: MuseCallState,
+  report: string,
+  now: number,
+  data: Record<string, unknown>,
+): MuseCallStep {
+  // Progress still waiting to be synced is older than the result; sent after it, it reads as news.
+  return {
+    state: { ...state, resultInjectedAt: now, sync: { ...state.sync, lines: [] } },
     effects: [
       {
         kind: "log",
         level: "info",
         message: "Agent result injected into Muse",
-        data: { taskId, status: result.status, chars: report.length },
+        data: { ...data, chars: report.length },
       },
       {
         kind: "send",
@@ -868,22 +914,27 @@ function stepAgentFinished(
   };
 }
 
-export function describeAgentResult(result: AgentTaskResult): string {
+/**
+ * The result as Muse should hear it: written in the first person, since the user hears one
+ * assistant. `asked` answers a request from this call; `own` is a turn the agent ran by itself.
+ */
+export function describeAgentResult(result: AgentTaskResult, origin: "asked" | "own"): string {
   const ending =
-    "请用中文口语、第一人称（当作是你自己做的），一两句话把结果告诉主人，不要提到 agent，不要念代码、路径细节或长列表。";
+    "请用中文口语、第一人称，一两句话告诉主人，不要念代码、路径细节或长列表。不要说“我让它执行了”“它说”“它跑完了”，要说“我执行了”“我看了”“我跑完了”。";
+  const opening = origin === "asked" ? "我刚才在做的事" : "我手上的工作自己又做完了一轮";
   switch (result.status) {
     case "finished": {
       const reply = result.lastMessage
         ? clip(toSpeakableText(result.lastMessage), MAX_RESULT_CHARS)
         : "";
       return reply
-        ? `刚才的任务做完了。结果（已截短）：\n${reply}\n${ending}`
-        : `刚才的任务做完了，但没有文字结果。${ending}`;
+        ? `${opening}做完了。我的结果（已截短）：\n${reply}\n${ending}`
+        : `${opening}做完了，没有文字结果。${ending}`;
     }
     case "awaiting_permission":
-      return `任务停下来等主人确认一个权限请求，需要主人在 Paseo app 里点一下。${ending}`;
+      return `${opening}停下来了，我需要主人在 Paseo app 里确认一个权限请求。${ending}`;
     case "failed":
-      return `刚才的任务出错了：${clip(result.error, 200)}\n${ending}`;
+      return `${opening}出错了：${clip(result.error, 200)}\n${ending}`;
   }
 }
 

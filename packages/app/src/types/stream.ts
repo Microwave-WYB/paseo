@@ -1011,6 +1011,10 @@ export interface NotificationItem {
   timestamp: Date;
   level: NotificationLevel;
   message: string;
+  /** A spoken turn from a voice call, rendered as conversation instead of a notice. */
+  voiceTranscript?: { speaker: "user" | "assistant" };
+  /** Presentation only: the request this spoken turn sent to the agent (see `foldVoiceRequests`). */
+  voiceRequest?: string;
 }
 
 export interface CompactionItem {
@@ -1921,6 +1925,7 @@ function reduceTimelineEvent(
         timestamp,
         level: item.level,
         message: item.message,
+        ...(item.voiceTranscript ? { voiceTranscript: item.voiceTranscript } : {}),
       };
       return appendNotification(state, notification);
     }

@@ -2538,6 +2538,10 @@ export const es: TranslationResources = {
     },
   },
   realtimeVoice: {
+    transcript: {
+      spoken: "Por voz",
+      asked: "→ Pedido: {{text}}",
+    },
     actions: {
       mute: "Silenciar voz en tiempo real",
       unmute: "Activar voz en tiempo real",

@@ -2553,6 +2553,10 @@ export const fr: TranslationResources = {
     },
   },
   realtimeVoice: {
+    transcript: {
+      spoken: "À la voix",
+      asked: "→ Demandé : {{text}}",
+    },
     actions: {
       mute: "Couper la voix en temps réel",
       unmute: "Réactiver la voix en temps réel",

@@ -165,6 +165,7 @@ const StoredTimelineItemSchema = z.discriminatedUnion("kind", [
     sourceType: z.enum(["error", "notification"]),
     level: z.enum(["info", "warning", "error"]),
     message: z.string(),
+    voiceTranscript: z.object({ speaker: z.enum(["user", "assistant"]) }).optional(),
   }),
   z.strictObject({
     ...TimelineItemBaseShape,
@@ -578,6 +579,7 @@ function serializeTimelineItem(item: StreamItem): StoredTimelineItem | null {
         sourceType: item.sourceType,
         level: item.level,
         message: item.message,
+        ...(item.voiceTranscript ? { voiceTranscript: item.voiceTranscript } : {}),
       };
     case "compaction":
       return {
@@ -710,6 +712,7 @@ function deserializeBuiltinTimelineItem(
         sourceType: item.sourceType,
         level: item.level,
         message: item.message,
+        ...(item.voiceTranscript ? { voiceTranscript: item.voiceTranscript } : {}),
       };
     case "compaction":
       return {

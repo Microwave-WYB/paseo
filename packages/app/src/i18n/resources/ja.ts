@@ -2504,6 +2504,10 @@ export const ja: TranslationResources = {
     },
   },
   realtimeVoice: {
+    transcript: {
+      spoken: "音声",
+      asked: "→ 依頼済み：{{text}}",
+    },
     actions: {
       mute: "リアルタイム音声をミュート",
       unmute: "リアルタイム音声のミュートを解除",

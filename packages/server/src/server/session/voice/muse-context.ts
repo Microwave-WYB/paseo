@@ -103,8 +103,24 @@ export function describeToolCall(item: ToolCallTimelineItem): string {
     case "plan":
       return "写计划";
     default:
-      return `用工具 ${item.name}`;
+      return describeUnknownTool(item.name);
   }
+}
+
+/** Tool names are not speech; say what kind of step it is. */
+function describeUnknownTool(name: string): string {
+  const lower = name.toLowerCase();
+  if (lower.includes("background")) {
+    if (/result|output|status|wait|poll|read/.test(lower)) return "查看后台任务的结果";
+    if (/start|spawn|run|launch/.test(lower)) return "在后台启动任务";
+    return "处理后台任务";
+  }
+  if (/bash|shell|exec|command|terminal/.test(lower)) return "运行一个命令";
+  if (/read|view|cat|open/.test(lower)) return "看一个文件";
+  if (/edit|write|patch|apply/.test(lower)) return "改一个文件";
+  if (/search|grep|find|glob/.test(lower)) return "搜索代码";
+  if (/web|fetch|browse|http/.test(lower)) return "查网页";
+  return "处理一个步骤";
 }
 
 function baseName(filePath: string): string {
@@ -246,8 +262,6 @@ export function describeAgentActivity(event: AgentStreamEvent): string | null {
   switch (event.type) {
     case "turn_started":
       return "开始处理一条新消息";
-    case "turn_completed":
-      return "这一轮做完了";
     case "turn_failed":
       return `这一轮出错了：${clip(event.error, 60)}`;
     case "turn_canceled":
@@ -259,10 +273,11 @@ export function describeAgentActivity(event: AgentStreamEvent): string | null {
       if (item.type !== "tool_call") return null;
       const step = describeToolCall(item);
       switch (item.status) {
+        // "Finished starting a background task" must not sound like the task finished.
         case "running":
-          return clip(`开始${step}`, MAX_SYNC_LINE_CHARS);
+          return clip(`正在${step}`, MAX_SYNC_LINE_CHARS);
         case "completed":
-          return clip(`完成${step}`, MAX_SYNC_LINE_CHARS);
+          return clip(`${step}这一步做完了`, MAX_SYNC_LINE_CHARS);
         case "failed":
           return clip(`${step}失败`, MAX_SYNC_LINE_CHARS);
         case "canceled":

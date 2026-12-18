@@ -76,6 +76,8 @@ import {
 } from "@/components/user-message/expansion-context";
 import { ToolCallSheetProvider } from "@/components/tool-call-sheet";
 import { createStreamPresentation } from "./presentation";
+import { foldVoiceRequests } from "./voice-transcript";
+import { VoiceTranscriptMessage } from "@/components/voice-transcript-message";
 import { isGroupableToolCall } from "@/tool-calls/detail-level/grouping";
 import {
   TOOL_CALL_RUN_DETAIL_MAX_HEIGHT,
@@ -594,8 +596,15 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     // cell-window and turn-lifecycle renders from background agents.
     // When isActive flips back to true, the context change triggers a re-render and
     // the component reads the current (fresh) streamItems/streamHead from props.
-    const effectiveStreamItems = useRetainedValue(streamItems, isActive);
-    const effectiveStreamHead = useRetainedValue(streamHead, isActive);
+    const retainedStreamItems = useRetainedValue(streamItems, isActive);
+    const retainedStreamHead = useRetainedValue(streamHead, isActive);
+    // A voice call's `[voice]` request renders under the spoken words that asked for it.
+    const foldedStream = useMemo(
+      () => foldVoiceRequests(retainedStreamItems, retainedStreamHead ?? EMPTY_STREAM_HEAD),
+      [retainedStreamItems, retainedStreamHead],
+    );
+    const effectiveStreamItems = foldedStream.tail;
+    const effectiveStreamHead = retainedStreamHead ? foldedStream.head : retainedStreamHead;
     const effectiveTurnPresentation = useRetainedValue(turnPresentation, isActive);
     const isTurnActive = effectiveTurnPresentation.isActive;
     const turnCollapse = useTurnCollapseControl({
@@ -1015,6 +1024,15 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
             return <TurnSummaryLine item={item} onExpandedChange={setTurnExpanded} />;
 
           case "notification":
+            if (item.voiceTranscript) {
+              return (
+                <VoiceTranscriptMessage
+                  speaker={item.voiceTranscript.speaker}
+                  message={item.message}
+                  request={item.voiceRequest}
+                />
+              );
+            }
             return <Notification level={item.level} message={item.message} />;
 
           case "todo_list":

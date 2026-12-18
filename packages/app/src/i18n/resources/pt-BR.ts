@@ -2520,6 +2520,10 @@ export const ptBR: TranslationResources = {
     },
   },
   realtimeVoice: {
+    transcript: {
+      spoken: "Por voz",
+      asked: "→ Pedido: {{text}}",
+    },
     actions: {
       mute: "Silenciar voz em tempo real",
       unmute: "Ativar voz em tempo real",

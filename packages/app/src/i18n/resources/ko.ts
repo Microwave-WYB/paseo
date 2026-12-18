@@ -2508,6 +2508,10 @@ export const ko: TranslationResources = {
     },
   },
   realtimeVoice: {
+    transcript: {
+      spoken: "음성",
+      asked: "→ 요청함: {{text}}",
+    },
     actions: {
       mute: "실시간 음성 음소거",
       unmute: "실시간 음성 음소거 해제",

@@ -21,7 +21,40 @@ function assistant(id: string, timestamp: Date, text = id): StreamItem {
   };
 }
 
+function spoken(id: string, speaker: "user" | "assistant", timestamp: Date): StreamItem {
+  return {
+    kind: "notification",
+    sourceType: "notification",
+    id,
+    level: "info",
+    message: id,
+    timestamp,
+    voiceTranscript: { speaker },
+  };
+}
+
 describe("deriveStreamTurnTiming", () => {
+  it("starts a turn at spoken words and leaves speech out of the previous turn's time", () => {
+    const at = (seconds: number) => new Date(Date.UTC(2026, 4, 15, 0, 0, seconds));
+    const timing = deriveStreamTurnTiming({
+      isTurnActive: false,
+      activeTurnStartedAt: null,
+      tail: [
+        user("u1", at(0)),
+        assistant("a1", at(5)),
+        // Spoken long after the first turn, with its own agent reply.
+        spoken("said", "user", at(40)),
+        spoken("ack", "assistant", at(41)),
+        assistant("a2", at(50)),
+        spoken("told", "assistant", at(58)),
+      ],
+      head: [],
+    });
+
+    assert.equal(timing.byItemId.get("a1")?.durationMs, 5000);
+    assert.equal(timing.byItemId.get("a2")?.durationMs, 10_000);
+  });
+
   it("starts elapsed time from the submitted prompt", () => {
     const submittedAt = new Date("2026-05-15T00:00:00.000Z");
 

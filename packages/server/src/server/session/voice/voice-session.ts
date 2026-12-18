@@ -27,7 +27,7 @@ import type { AgentSessionConfig } from "../../agent/agent-sdk-types.js";
 import type { LocalSpeechModelId } from "../../speech/providers/local/models.js";
 import { toResolver, type Resolvable } from "../../speech/provider-resolver.js";
 import type { SpeechReadinessSnapshot, SpeechReadinessState } from "../../speech/speech-runtime.js";
-import { MuseLiveCall, type MuseLiveConfig } from "./muse-live.js";
+import { MuseLiveCall, type MuseAgentSignal, type MuseLiveConfig } from "./muse-live.js";
 import type { AgentTaskResult, MuseTranscriptEntry } from "./muse-live-core.js";
 import {
   buildPreseededHistory,
@@ -178,8 +178,9 @@ export interface VoiceSessionOptions {
   museLive?: {
     config: MuseLiveConfig;
     readContext(agentId: string): Promise<AgentContextSnapshot>;
-    /** Progress lines for the agent; returns the unsubscribe. */
-    watchAgent(agentId: string, listener: (line: string, endsTurn: boolean) => void): () => void;
+    readLastReply(agentId: string): Promise<string | null>;
+    /** Progress lines and turn ends for the agent; returns the unsubscribe. */
+    watchAgent(agentId: string, listener: (signal: MuseAgentSignal) => void): () => void;
     delegateToAgent(agentId: string, text: string, signal: AbortSignal): Promise<AgentTaskResult>;
     recordTranscript(agentId: string, entry: MuseTranscriptEntry): Promise<void>;
   };
@@ -614,6 +615,7 @@ export class VoiceSession {
       preseededHistory: opening ? buildPreseededHistory(opening) : [],
       readContext: async (detail) =>
         formatContextAnswer(await museLive.readContext(agentId), detail),
+      readLastReply: () => museLive.readLastReply(agentId),
       watchAgent: (listener) => museLive.watchAgent(agentId, listener),
       emit: (msg) => this.emit(msg),
       runAgent: (text, signal) => museLive.delegateToAgent(agentId, text, signal),

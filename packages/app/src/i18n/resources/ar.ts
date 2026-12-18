@@ -2501,6 +2501,10 @@ export const ar: TranslationResources = {
     },
   },
   realtimeVoice: {
+    transcript: {
+      spoken: "صوتيًا",
+      asked: "→ طُلب: {{text}}",
+    },
     actions: {
       mute: "كتم صوت الوقت الحقيقي",
       unmute: "إلغاء كتم صوت الوقت الحقيقي",

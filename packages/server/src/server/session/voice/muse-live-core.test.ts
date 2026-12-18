@@ -503,10 +503,9 @@ describe("stepMuseCall read_context", () => {
 });
 
 describe("stepMuseCall silent sync", () => {
-  const activity = (line: string, now: number, endsTurn = false): MuseCallEvent => ({
+  const activity = (line: string, now: number): MuseCallEvent => ({
     kind: "agent_activity",
     line,
-    endsTurn,
     now,
   });
   const synced = (effects: MuseCallEffect[]) =>
@@ -544,13 +543,75 @@ describe("stepMuseCall silent sync", () => {
     ]);
   });
 
-  it("skips the end of a voice task, whose result is spoken instead", () => {
+  it("syncs progress lines without asking Muse to reply even during a voice task", () => {
     const { effects } = run([
       server(toolCall("call_1", "跑测试")),
-      activity("这一轮做完了", 0, true),
+      activity("开始运行命令 npm test", 0),
     ]);
-    expect(sent(effects).some((message) => message.type === "conversation.item.create")).toBe(
-      false,
+    expect(sent(effects).some((message) => message.type === "response.create")).toBe(false);
+  });
+});
+
+describe("stepMuseCall turns the call did not ask for", () => {
+  it("speaks a turn the agent finished on its own, in the first person", () => {
+    const ended = run([{ kind: "agent_turn_ended", now: 10_000 }]);
+    expect(ended.effects).toContainEqual({ kind: "read_last_reply" });
+    const told = run(
+      [
+        {
+          kind: "agent_turn_finished",
+          lastMessage: "后台的 sleep 90 跑完了，退出码 0。",
+          now: 10_050,
+        },
+      ],
+      ended.state,
     );
+    const [item, create] = sent(told.effects);
+    expect(create).toEqual({ type: "response.create" });
+    const text = (item.item as { content: Array<{ text: string }> }).content[0].text;
+    expect(text).toContain("我手上的工作自己又做完了一轮");
+    expect(text).toContain("后台的 sleep 90 跑完了");
+    expect(text).toContain("不要说“我让它执行了”");
+  });
+
+  it("leaves the turn of a voice task to its own result, whichever arrives first", () => {
+    const pending = run([server(toolCall("call_1", "跑测试"))]);
+    const endedFirst = run([{ kind: "agent_turn_ended", now: 1000 }], pending.state);
+    expect(endedFirst.effects).not.toContainEqual({ kind: "read_last_reply" });
+
+    const resultFirst = run(
+      [
+        {
+          kind: "agent_finished",
+          taskId: 1,
+          result: { status: "finished", lastMessage: "好了" },
+          now: 1000,
+        },
+        { kind: "agent_turn_ended", now: 1200 },
+      ],
+      pending.state,
+    );
+    expect(resultFirst.effects).not.toContainEqual({ kind: "read_last_reply" });
+    // A later turn is the agent's own again.
+    const later = run([{ kind: "agent_turn_ended", now: 60_000 }], resultFirst.state);
+    expect(later.effects).toContainEqual({ kind: "read_last_reply" });
+  });
+});
+
+describe("stepMuseCall sync after a result", () => {
+  it("drops progress that was waiting when a result is told", () => {
+    const { effects } = run([
+      { kind: "agent_activity", line: "正在运行命令 ls", now: 0 },
+      { kind: "agent_activity", line: "运行命令 ls这一步做完了", now: 1000 },
+      { kind: "agent_turn_ended", now: 1500 },
+      { kind: "agent_turn_finished", lastMessage: "有三个文件", now: 1600 },
+      { kind: "sync_due", now: 5000 },
+    ]);
+    const synced = sent(effects).filter(
+      (message) =>
+        message.type === "conversation.item.create" && JSON.stringify(message).includes("后台进展"),
+    );
+    expect(synced).toHaveLength(1);
+    expect(JSON.stringify(synced[0])).toContain("正在运行命令 ls");
   });
 });

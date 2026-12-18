@@ -2449,6 +2449,10 @@ export const zhCN: TranslationResources = {
     },
   },
   realtimeVoice: {
+    transcript: {
+      spoken: "语音",
+      asked: "→ 已执行：{{text}}",
+    },
     actions: {
       mute: "静音 realtime voice",
       unmute: "取消静音 realtime voice",

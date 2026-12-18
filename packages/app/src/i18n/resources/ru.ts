@@ -2529,6 +2529,10 @@ export const ru: TranslationResources = {
     },
   },
   realtimeVoice: {
+    transcript: {
+      spoken: "Голосом",
+      asked: "→ Запрошено: {{text}}",
+    },
     actions: {
       mute: "Отключить микрофон в голосовом режиме реального времени",
       unmute: "Включить микрофон в голосовом режиме реального времени",

@@ -1,5 +1,6 @@
 import { getAssistantReply, type StreamItem } from "@/types/stream";
 import { startsNewTurn, isTurnTrigger } from "@/agent-stream/turn-membership";
+import { isSpokenTurn } from "@/agent-stream/voice-transcript";
 
 export interface TurnTiming {
   completedAt: Date;
@@ -69,7 +70,8 @@ function walkTurns(
       lastItemAt = null;
       assistantIds = [];
     }
-    lastItemAt = item.timestamp;
+    // Speech is recorded when it ends, often after the agent finished; it is not the agent's work.
+    if (!isSpokenTurn(item)) lastItemAt = item.timestamp;
     if (getAssistantReply(item)) {
       assistantIds.push(item.id);
     }

@@ -2509,6 +2509,10 @@ export const en = {
     },
   },
   realtimeVoice: {
+    transcript: {
+      spoken: "Spoken",
+      asked: "→ Asked: {{text}}",
+    },
     actions: {
       mute: "Mute realtime voice",
       unmute: "Unmute realtime voice",

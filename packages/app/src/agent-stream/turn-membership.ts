@@ -1,5 +1,6 @@
 import { continuesTimelineTurn, isTimelineTurnTrigger } from "@getpaseo/protocol/timeline-turn";
 import { getIncomingAgentMessage, isAgentToolCallItem, type StreamItem } from "@/types/stream";
+import { isSpokenTurn, isSpokenUserTurn } from "./voice-transcript";
 
 /**
  * Runtime turn membership shared with daemon pagination and turnMetrics stamping.
@@ -10,6 +11,15 @@ export function continuesRuntimeTurn(
   next: StreamItem | null,
 ): boolean {
   if (!previous || !next) return false;
+  // Speech outside any run ends where the next run begins.
+  if (
+    isSpokenTurn(previous) &&
+    previous.turnId === undefined &&
+    next.turnId !== undefined &&
+    !isSpokenTurn(next)
+  ) {
+    return false;
+  }
   return continuesTimelineTurn(
     previous.turnId,
     next.turnId,
@@ -65,6 +75,8 @@ function turnSource(item: StreamItem): StreamItem {
 
 export function isTurnTrigger(item: StreamItem): boolean {
   const source = turnSource(item);
+  // What the user said in a voice call starts the turn it leads to, like a typed prompt.
+  if (isSpokenUserTurn(source)) return true;
   return isTimelineTurnTrigger(
     isAgentToolCallItem(source)
       ? { type: source.kind, name: source.payload.data.name }

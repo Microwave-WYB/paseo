@@ -51,6 +51,8 @@ export function resolveMuseLiveConfig(env: NodeJS.ProcessEnv): MuseLiveConfig | 
   };
 }
 
+export type MuseAgentSignal = { kind: "progress"; line: string } | { kind: "turn_ended" };
+
 export interface MuseLiveCallOptions {
   config: MuseLiveConfig;
   logger: pino.Logger;
@@ -60,8 +62,10 @@ export interface MuseLiveCallOptions {
   runAgent: (text: string, signal: AbortSignal) => Promise<AgentTaskResult>;
   /** Read-only answer for `read_context`. */
   readContext: (detail: MuseContextDetail) => Promise<string>;
-  /** Progress lines from the agent while the call is open; returns the unsubscribe. */
-  watchAgent: (listener: (line: string, endsTurn: boolean) => void) => () => void;
+  /** The agent's latest reply, told when it finishes a turn the call did not ask for. */
+  readLastReply: () => Promise<string | null>;
+  /** Progress lines and turn ends from the agent while the call is open; returns the unsubscribe. */
+  watchAgent: (listener: (signal: MuseAgentSignal) => void) => () => void;
   onTranscript: (entry: MuseTranscriptEntry) => void;
   onClosed: (reason: string) => void;
 }
@@ -180,8 +184,12 @@ export class MuseLiveCall {
       this.options.logger.warn({ err: error }, "Muse socket error");
       this.close("socket error");
     });
-    this.unwatchAgent = this.options.watchAgent((line, endsTurn) =>
-      this.dispatch({ kind: "agent_activity", line, endsTurn, now: Date.now() }),
+    this.unwatchAgent = this.options.watchAgent((signal) =>
+      this.dispatch(
+        signal.kind === "progress"
+          ? { kind: "agent_activity", line: signal.line, now: Date.now() }
+          : { kind: "agent_turn_ended", now: Date.now() },
+      ),
     );
     this.keepalive = setInterval(() => {
       if (Date.now() - this.lastInputAt < KEEPALIVE_IDLE_MS) return;
@@ -246,6 +254,14 @@ export class MuseLiveCall {
               effect.callId,
               `读取失败：${error instanceof Error ? error.message : String(error)}`,
             ),
+        );
+        return;
+      case "read_last_reply":
+        void this.options.readLastReply().then(
+          (lastMessage) =>
+            this.dispatch({ kind: "agent_turn_finished", lastMessage, now: Date.now() }),
+          (error: unknown) =>
+            this.options.logger.warn({ err: error }, "Failed to read the agent's latest reply"),
         );
         return;
       case "schedule_sync":
