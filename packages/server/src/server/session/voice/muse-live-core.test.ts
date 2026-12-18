@@ -239,6 +239,7 @@ describe("stepMuseCall audio", () => {
       server(delta(1920)),
       server(delta(1920)),
       server({ type: "audio.done" }),
+      server({ type: "response.done", status: "completed" }),
     ]);
     const chunks = audio(effects);
     expect(
@@ -248,6 +249,35 @@ describe("stepMuseCall audio", () => {
       [1, true, 1920],
     ]);
     expect(new Set(chunks.map((chunk) => chunk.groupId))).toEqual(new Set(["call-1"]));
+  });
+
+  it("drops the buffered tail of a reply that Muse cancels before reporting the barge-in", () => {
+    // Order observed from Muse: audio.done and response.done(cancelled) arrive before speech_started.
+    const { effects } = run([
+      server({ type: "response.created" }),
+      server(delta(4800)),
+      server(delta(3000)),
+      server({ type: "audio.done" }),
+      server({ type: "response.done", status: "cancelled" }),
+      server({ type: "speech_started" }),
+    ]);
+    expect(
+      audio(effects).map(({ chunkIndex, isLast, audio: bytes }) => [
+        chunkIndex,
+        isLast,
+        bytes.length,
+      ]),
+    ).toEqual([
+      [0, false, 4800],
+      [1, true, 960],
+    ]);
+    expect(audio(effects)[1].audio.every((byte) => byte === 0)).toBe(true);
+    expect(effects).toContainEqual({
+      kind: "log",
+      level: "info",
+      message: "Muse reply done",
+      data: { status: "cancelled", reply: 1, droppedAudioBytes: 3000 },
+    });
   });
 
   it("stops playback on barge-in and drops the rest of the interrupted reply", () => {
@@ -263,6 +293,12 @@ describe("stepMuseCall audio", () => {
     ));
     expect(effects[0]).toEqual({ kind: "speech_state", isSpeaking: true });
     expect(audio(effects)).toHaveLength(0);
+    expect(effects).toContainEqual({
+      kind: "log",
+      level: "info",
+      message: "Muse reply done",
+      data: { status: "cancelled", reply: 1, droppedAudioBytes: 9600 },
+    });
 
     ({ effects } = run([server({ type: "response.created" }), server(delta(4800))], state));
     expect(audio(effects)[0]).toMatchObject({ groupId: "call-2", chunkIndex: 0 });
@@ -281,6 +317,27 @@ describe("stepMuseCall audio", () => {
     );
     expect(latency).toHaveLength(1);
     expect(latency[0].data).toMatchObject({ sinceUserTurnEndMs: 450 });
+  });
+
+  it("measures result latency on the first reply created after the result was injected", () => {
+    const { effects } = run([
+      server(toolCall("call_1", "ls")),
+      server({ type: "response.created" }, 100),
+      {
+        kind: "agent_finished",
+        taskId: 1,
+        result: { status: "finished", lastMessage: "done" },
+        now: 200,
+      },
+      server(delta(100), 250),
+      server({ type: "response.done", status: "completed" }, 300),
+      server({ type: "response.created" }, 400),
+      server(delta(100), 900),
+    ]);
+    const latency = effects.flatMap((effect) =>
+      effect.kind === "log" && effect.message === "Muse first reply audio" ? [effect.data] : [],
+    );
+    expect(latency).toEqual([{ reply: 2, sinceUserTurnEndMs: null, sinceResultInjectedMs: 700 }]);
   });
 
   it("resamples app input before appending it", () => {

@@ -334,6 +334,10 @@ export interface MuseCallState {
   turnEndedAt: number | null;
   /** When an agent result was injected, for result-speech latency. */
   resultInjectedAt: number | null;
+  /** Injection time carried by the first reply created after it. */
+  resultReplyFrom: number | null;
+  /** Reply audio dropped after a barge-in, reported when the reply ends. */
+  droppedAudioBytes: number;
 }
 
 export function initialMuseCallState(callTag: string): MuseCallState {
@@ -348,6 +352,8 @@ export function initialMuseCallState(callTag: string): MuseCallState {
     latestTaskId: null,
     turnEndedAt: null,
     resultInjectedAt: null,
+    resultReplyFrom: null,
+    droppedAudioBytes: 0,
   };
 }
 
@@ -390,12 +396,23 @@ function stepServerEvent(state: MuseCallState, event: MuseServerEvent, now: numb
       // The server trims its own reply; the app must stop playing what it has.
       return {
         state: { ...state, output: null, dropAudio: true },
-        effects: [{ kind: "speech_state", isSpeaking: true }],
+        effects: [
+          { kind: "speech_state", isSpeaking: true },
+          {
+            kind: "log",
+            level: "info",
+            message: "Muse speech started",
+            data: { interruptedGroup: state.output?.groupId ?? null },
+          },
+        ],
       };
     case "speech_stopped":
       return {
         state: { ...state, turnEndedAt: now },
-        effects: [{ kind: "speech_state", isSpeaking: false }],
+        effects: [
+          { kind: "speech_state", isSpeaking: false },
+          { kind: "log", level: "info", message: "Muse speech stopped" },
+        ],
       };
     case "response.created": {
       const replyCount = state.replyCount + 1;
@@ -405,6 +422,8 @@ function stepServerEvent(state: MuseCallState, event: MuseServerEvent, now: numb
           dropAudio: false,
           replyCount,
           output: newOutputGroup(state.callTag, replyCount),
+          resultInjectedAt: null,
+          resultReplyFrom: state.resultInjectedAt,
         },
         effects: [],
       };
@@ -412,20 +431,22 @@ function stepServerEvent(state: MuseCallState, event: MuseServerEvent, now: numb
     case "audio.delta":
       return stepAudioDelta(state, event.audio, now);
     case "audio.done":
+      // Muse cancels a reply on barge-in before it reports speech_started, so the group is
+      // closed on response.done, once its status says whether the tail should play.
+      return { state, effects: [] };
     case "response.done": {
-      const effects: MuseCallEffect[] = [];
-      if (state.output && !state.dropAudio) {
-        effects.push(closeOutputGroup(state.output));
-      }
-      if (event.type === "response.done") {
-        effects.push({
-          kind: "log",
-          level: "info",
-          message: "Muse reply done",
-          data: { status: event.status },
-        });
-      }
-      return { state: { ...state, output: null }, effects };
+      const ended = stepReplyEnd(state, event.status);
+      ended.effects.push({
+        kind: "log",
+        level: "info",
+        message: "Muse reply done",
+        data: {
+          status: event.status,
+          reply: state.replyCount,
+          droppedAudioBytes: ended.state.droppedAudioBytes,
+        },
+      });
+      return { state: { ...ended.state, droppedAudioBytes: 0 }, effects: ended.effects };
     }
     case "tool_call":
       return stepToolCall(state, event);
@@ -461,22 +482,48 @@ function stepServerEvent(state: MuseCallState, event: MuseServerEvent, now: numb
   }
 }
 
+/**
+ * Close the reply's audio group. A completed reply plays its buffered tail; a cancelled one
+ * drops it and closes the group with silence so the app's playback queue moves on.
+ */
+function stepReplyEnd(state: MuseCallState, status: string): MuseCallStep {
+  const group = state.output;
+  if (!group || state.dropAudio) return { state: { ...state, output: null }, effects: [] };
+  if (status === "cancelled") {
+    return {
+      state: {
+        ...state,
+        output: null,
+        droppedAudioBytes: state.droppedAudioBytes + group.pendingBytes,
+      },
+      effects: [closeOutputGroup({ ...group, pending: [], pendingBytes: 0 })],
+    };
+  }
+  return { state: { ...state, output: null }, effects: [closeOutputGroup(group)] };
+}
+
 function stepAudioDelta(state: MuseCallState, audio: Buffer, now: number): MuseCallStep {
-  if (state.dropAudio || audio.length === 0) return { state, effects: [] };
+  if (state.dropAudio) {
+    return {
+      state: { ...state, droppedAudioBytes: state.droppedAudioBytes + audio.length },
+      effects: [],
+    };
+  }
+  if (audio.length === 0) return { state, effects: [] };
   const effects: MuseCallEffect[] = [];
   let next = state;
-  if (state.turnEndedAt !== null || state.resultInjectedAt !== null) {
+  if (state.turnEndedAt !== null || state.resultReplyFrom !== null) {
     effects.push({
       kind: "log",
       level: "info",
       message: "Muse first reply audio",
       data: {
+        reply: state.replyCount,
         sinceUserTurnEndMs: state.turnEndedAt === null ? null : now - state.turnEndedAt,
-        sinceResultInjectedMs:
-          state.resultInjectedAt === null ? null : now - state.resultInjectedAt,
+        sinceResultInjectedMs: state.resultReplyFrom === null ? null : now - state.resultReplyFrom,
       },
     });
-    next = { ...next, turnEndedAt: null, resultInjectedAt: null };
+    next = { ...next, turnEndedAt: null, resultReplyFrom: null };
   }
   const replyCount = next.output ? next.replyCount : next.replyCount + 1;
   const group = next.output ?? newOutputGroup(next.callTag, replyCount);
