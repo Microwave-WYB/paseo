@@ -8,6 +8,12 @@ import type {
 } from "./audio-engine-types";
 
 import { createPlaybackQueue } from "./playback";
+import { INITIAL_PLAYOUT, stepPlayout, type PlayoutState } from "./playout";
+
+interface ScheduledSource {
+  source: AudioBufferSourceNode;
+  gain: GainNode;
+}
 
 function getAudioContextCtor(): typeof AudioContext | null {
   if (typeof window === "undefined") {
@@ -62,6 +68,9 @@ export function createAudioEngine(
     gain: GainNode | null;
     started: boolean;
     muted: boolean;
+    playout: PlayoutState;
+    /** Sources started or scheduled on the playback context and not yet ended. */
+    live: Set<ScheduledSource>;
   } = {
     playbackContext: null,
     captureContext: null,
@@ -71,6 +80,8 @@ export function createAudioEngine(
     gain: null,
     started: false,
     muted: false,
+    playout: INITIAL_PLAYOUT,
+    live: new Set(),
   };
 
   async function ensurePlaybackContext(): Promise<AudioContext> {
@@ -120,11 +131,33 @@ export function createAudioEngine(
     return context;
   }
 
+  /** Ramp the given sources to silence and forget the timeline they were on. */
+  function fadeOut(context: AudioContext, nodes: Iterable<ScheduledSource>): void {
+    const step = stepPlayout(refs.playout, { kind: "stop", now: context.currentTime });
+    refs.playout = step.state;
+    for (const effect of step.effects) {
+      if (effect.kind !== "fade_out") continue;
+      for (const node of nodes) {
+        const gain = node.gain.gain;
+        gain.cancelScheduledValues(effect.from);
+        gain.setValueAtTime(gain.value, effect.from);
+        gain.linearRampToValueAtTime(0, effect.until);
+        try {
+          node.source.stop(effect.until);
+        } catch {
+          // Already stopped.
+        }
+      }
+    }
+  }
+
   async function playAudio(audio: AudioPlaybackSource, signal: AbortSignal): Promise<number> {
     const context = await ensurePlaybackContext();
     const arrayBuffer = await audio.arrayBuffer();
     const type = (audio.type || "").toLowerCase();
-    const audioBuffer = type.startsWith("audio/pcm")
+    const streamed = type.startsWith("audio/pcm");
+    // PCM keeps its own sample rate; the context resamples once to the device rate.
+    const audioBuffer = streamed
       ? pcm16LeToAudioBuffer(
           context,
           new Uint8Array(arrayBuffer),
@@ -134,32 +167,64 @@ export function createAudioEngine(
 
     if (signal.aborted) throw new Error("Playback stopped");
     const durationSec = audioBuffer.duration;
+    const step = stepPlayout(refs.playout, {
+      kind: "schedule",
+      now: context.currentTime,
+      duration: durationSec,
+      streamed,
+    });
+    refs.playout = step.state;
+    const start = step.effects.find((effect) => effect.kind === "start");
+    if (!start) throw new Error("Playback was not scheduled");
+
     const source = context.createBufferSource();
     source.buffer = audioBuffer;
-    source.connect(context.destination);
+    const gain = context.createGain();
+    source.connect(gain);
+    gain.connect(context.destination);
+    const node: ScheduledSource = { source, gain };
+    refs.live.add(node);
+    source.addEventListener(
+      "ended",
+      () => {
+        refs.live.delete(node);
+        source.disconnect();
+        gain.disconnect();
+      },
+      { once: true },
+    );
 
     return await new Promise<number>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const settle = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", abort);
+        source.removeEventListener("ended", finish);
+      };
+      const finish = () => {
+        settle();
+        resolve(durationSec);
+      };
       const abort = () => {
-        source.stop();
-        source.disconnect();
+        settle();
+        fadeOut(context, [node]);
         reject(new Error("Playback stopped"));
       };
       signal.addEventListener("abort", abort, { once: true });
-      source.addEventListener(
-        "ended",
-        () => {
-          signal.removeEventListener("abort", abort);
-          source.disconnect();
-          resolve(durationSec);
-        },
-        { once: true },
-      );
+      source.addEventListener("ended", finish, { once: true });
       try {
-        source.start();
+        source.start(start.at);
       } catch (error) {
-        signal.removeEventListener("abort", abort);
+        settle();
+        refs.live.delete(node);
         source.disconnect();
+        gain.disconnect();
         reject(error);
+        return;
+      }
+      // A streamed chunk hands over before it ends so the next one lands right after it.
+      if (start.resolveAt < start.endsAt) {
+        timer = setTimeout(finish, Math.max(0, (start.resolveAt - context.currentTime) * 1000));
       }
     });
   }
@@ -212,6 +277,9 @@ export function createAudioEngine(
 
       const playbackContext = refs.playbackContext;
       refs.playbackContext = null;
+      // A new context's clock restarts at zero.
+      refs.playout = INITIAL_PLAYOUT;
+      refs.live.clear();
       if (playbackContext && playbackContext.state !== "closed") {
         await playbackContext.close().catch(() => undefined);
       }
@@ -313,7 +381,11 @@ export function createAudioEngine(
     },
 
     play: playback.play,
-    stop: playback.stop,
+    stop() {
+      playback.stop();
+      // Chunks that already handed over are still scheduled; silence them too.
+      if (refs.playbackContext) fadeOut(refs.playbackContext, [...refs.live]);
+    },
     clearQueue: playback.clearQueue,
     isPlaying: playback.isPlaying,
   };
