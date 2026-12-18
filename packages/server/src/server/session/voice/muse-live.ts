@@ -43,7 +43,8 @@ export function resolveMuseLiveConfig(env: NodeJS.ProcessEnv): MuseLiveConfig | 
       env.PASEO_VOICE_MUSE_KEY_FILE ?? path.join(homedir(), ".config", "voice-bridge", "muse.key"),
     voice: env.PASEO_VOICE_MUSE_VOICE ?? "summit",
     delegationModel: env.PASEO_VOICE_MUSE_DELEGATION_MODEL ?? "muse-ember-1.1",
-    endpointingDelayMs: ([200, 400, 600, 800, 1000] as const).find((value) => value === delay) ?? 600,
+    endpointingDelayMs:
+      ([200, 400, 600, 800, 1000] as const).find((value) => value === delay) ?? 600,
     url: env.PASEO_VOICE_MUSE_URL ?? MUSE_URL,
   };
 }
@@ -153,9 +154,15 @@ export class MuseLiveCall {
 
   private attach(): void {
     this.socket.on("message", (data) => {
-      this.dispatch({ kind: "server", event: decodeMuseServerEvent(data.toString()), now: Date.now() });
+      this.dispatch({
+        kind: "server",
+        event: decodeMuseServerEvent(data.toString()),
+        now: Date.now(),
+      });
     });
-    this.socket.on("close", (code, reason) => this.close(`Muse closed (${code} ${reason.toString()})`));
+    this.socket.on("close", (code, reason) =>
+      this.close(`Muse closed (${code} ${reason.toString()})`),
+    );
     this.socket.on("error", (error) => {
       this.options.logger.warn({ err: error }, "Muse socket error");
       this.close("socket error");
@@ -200,7 +207,10 @@ export class MuseLiveCall {
         });
         return;
       case "speech_state":
-        this.options.emit({ type: "voice_input_state", payload: { isSpeaking: effect.isSpeaking } });
+        this.options.emit({
+          type: "voice_input_state",
+          payload: { isSpeaking: effect.isSpeaking },
+        });
         return;
       case "run_agent":
         void this.options.runAgent(effect.text, this.abort.signal).then(
@@ -213,7 +223,10 @@ export class MuseLiveCall {
         );
         return;
       case "log":
-        this.options.logger[effect.level]({ sessionTag: this.sessionTag, ...effect.data }, effect.message);
+        this.options.logger[effect.level](
+          { sessionTag: this.sessionTag, ...effect.data },
+          effect.message,
+        );
         return;
     }
   }

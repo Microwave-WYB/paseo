@@ -96,7 +96,8 @@ export function buildMuseHandshake(options: MuseHandshakeOptions): Record<string
                 properties: {
                   text: {
                     type: "string",
-                    description: "The user's request, rewritten as a clear, complete message for the agent.",
+                    description:
+                      "The user's request, rewritten as a clear, complete message for the agent.",
                   },
                 },
                 required: ["text"],
@@ -116,7 +117,9 @@ export function formatBriefing(briefing: MuseBriefing): string {
     `当前打开的 agent：${briefing.agentTitle?.trim() || "（无标题）"}。状态：${formatAgentState(briefing.agentState)}。`,
   ];
   if (briefing.lastUserMessage) {
-    lines.push(`主人最近发给 agent 的消息：${clip(briefing.lastUserMessage, MAX_BRIEFING_MESSAGE_CHARS)}`);
+    lines.push(
+      `主人最近发给 agent 的消息：${clip(briefing.lastUserMessage, MAX_BRIEFING_MESSAGE_CHARS)}`,
+    );
   }
   if (briefing.lastAgentMessage) {
     lines.push(
@@ -192,7 +195,10 @@ export function decodeMuseServerEvent(raw: string): MuseServerEvent {
     case "response.output_audio_transcript.done":
       return { type: "assistant_transcript", text: str(message.transcript) };
     case "response.done":
-      return { type: "response.done", status: str(message.status) || str(asRecord(message.response).status) };
+      return {
+        type: "response.done",
+        status: str(message.status) || str(asRecord(message.response).status),
+      };
     case "delegation.tool_call":
       return {
         type: "tool_call",
@@ -202,7 +208,11 @@ export function decodeMuseServerEvent(raw: string): MuseServerEvent {
       };
     case "delegation.response.done": {
       const outputText = str(message.output_text);
-      return { type: "delegation.done", status: str(message.status), outputText: outputText || null };
+      return {
+        type: "delegation.done",
+        status: str(message.status),
+        outputText: outputText || null,
+      };
     }
     default:
       return { type: "ignored", rawType };
@@ -364,7 +374,10 @@ function stepInputAudio(state: MuseCallState, pcm: Buffer, sampleRate: number): 
       ? [
           {
             kind: "send",
-            message: { type: "input_audio_buffer.append", audio: resampled.output.toString("base64") },
+            message: {
+              type: "input_audio_buffer.append",
+              audio: resampled.output.toString("base64"),
+            },
           },
         ]
       : [];
@@ -405,7 +418,12 @@ function stepServerEvent(state: MuseCallState, event: MuseServerEvent, now: numb
         effects.push(closeOutputGroup(state.output));
       }
       if (event.type === "response.done") {
-        effects.push({ kind: "log", level: "info", message: "Muse reply done", data: { status: event.status } });
+        effects.push({
+          kind: "log",
+          level: "info",
+          message: "Muse reply done",
+          data: { status: event.status },
+        });
       }
       return { state: { ...state, output: null }, effects };
     }
@@ -454,7 +472,8 @@ function stepAudioDelta(state: MuseCallState, audio: Buffer, now: number): MuseC
       message: "Muse first reply audio",
       data: {
         sinceUserTurnEndMs: state.turnEndedAt === null ? null : now - state.turnEndedAt,
-        sinceResultInjectedMs: state.resultInjectedAt === null ? null : now - state.resultInjectedAt,
+        sinceResultInjectedMs:
+          state.resultInjectedAt === null ? null : now - state.resultInjectedAt,
       },
     });
     next = { ...next, turnEndedAt: null, resultInjectedAt: null };
@@ -491,11 +510,18 @@ function stepToolCall(
   const text = event.name === MUSE_TOOL_NAME ? parseToolText(event.arguments) : null;
   if (!text) {
     const reason =
-      event.name === MUSE_TOOL_NAME ? "错误：text 参数为空。" : `错误：没有名为 ${event.name} 的工具。`;
+      event.name === MUSE_TOOL_NAME
+        ? "错误：text 参数为空。"
+        : `错误：没有名为 ${event.name} 的工具。`;
     return {
       state: { ...state, answeredCalls: state.answeredCalls + 1 },
       effects: [
-        { kind: "log", level: "warn", message: "Muse tool call rejected", data: { name: event.name } },
+        {
+          kind: "log",
+          level: "warn",
+          message: "Muse tool call rejected",
+          data: { name: event.name },
+        },
         toolOutput(event.callId, reason),
       ],
     };
@@ -555,7 +581,9 @@ export function describeAgentResult(result: AgentTaskResult): string {
   const ending = "请用中文口语，一两句话把结果告诉主人，不要念代码、路径细节或长列表。";
   switch (result.status) {
     case "finished": {
-      const reply = result.lastMessage ? clip(toSpeakableText(result.lastMessage), MAX_RESULT_CHARS) : "";
+      const reply = result.lastMessage
+        ? clip(toSpeakableText(result.lastMessage), MAX_RESULT_CHARS)
+        : "";
       return reply
         ? `agent 完成了刚才转交的任务。它的回复（已截短）：\n${reply}\n${ending}`
         : `agent 完成了刚才转交的任务，但没有文字回复。${ending}`;

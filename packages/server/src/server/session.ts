@@ -2348,7 +2348,8 @@ export class Session {
       signal,
       waitForActive: true,
     });
-    if (result.permission) return { status: "awaiting_permission", lastMessage: result.lastMessage };
+    if (result.permission)
+      return { status: "awaiting_permission", lastMessage: result.lastMessage };
     if (result.status === "error") {
       return { status: "failed", error: result.lastMessage ?? "The agent run failed." };
     }

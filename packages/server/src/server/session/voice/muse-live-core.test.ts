@@ -99,7 +99,12 @@ describe("decodeMuseServerEvent", () => {
           },
         }),
       ),
-    ).toEqual({ type: "tool_call", callId: "call_1", name: "send_to_agent", arguments: '{"text":"list files"}' });
+    ).toEqual({
+      type: "tool_call",
+      callId: "call_1",
+      name: "send_to_agent",
+      arguments: '{"text":"list files"}',
+    });
     const delta = decodeMuseServerEvent(
       JSON.stringify({
         type: "response.output_audio.delta",
@@ -116,14 +121,21 @@ describe("decodeMuseServerEvent", () => {
 
 describe("resamplePcm16", () => {
   it("turns 16 kHz into 24 kHz the same way whether the input is chunked or whole", () => {
-    const samples = Array.from({ length: 1600 }, (_, index) => Math.round(Math.sin(index / 7) * 10000));
+    const samples = Array.from({ length: 1600 }, (_, index) =>
+      Math.round(Math.sin(index / 7) * 10000),
+    );
     const whole = resamplePcm16(INITIAL_RESAMPLER, pcm(samples), 16000, 24000).output;
 
     let state = INITIAL_RESAMPLER;
     const parts: Buffer[] = [];
     // Odd-sized chunks split samples across chunk edges.
     for (let offset = 0; offset < samples.length * 2; offset += 333) {
-      const result = resamplePcm16(state, pcm(samples).subarray(offset, offset + 333), 16000, 24000);
+      const result = resamplePcm16(
+        state,
+        pcm(samples).subarray(offset, offset + 333),
+        16000,
+        24000,
+      );
       state = result.state;
       parts.push(result.output);
     }
@@ -146,7 +158,11 @@ describe("stepMuseCall delegation", () => {
       server(toolCall("call_1", "列一下当前目录的文件")),
       server({ type: "delegation.done", status: "completed", outputText: null }),
     ]);
-    expect(effects).toContainEqual({ kind: "run_agent", taskId: 1, text: "[voice] 列一下当前目录的文件" });
+    expect(effects).toContainEqual({
+      kind: "run_agent",
+      taskId: 1,
+      text: "[voice] 列一下当前目录的文件",
+    });
     expect(sent(effects).map((message) => message.type)).toEqual([
       "delegation.item.create",
       "delegation.response.create",
@@ -163,7 +179,9 @@ describe("stepMuseCall delegation", () => {
       server({ type: "delegation.done", status: "completed", outputText: null }),
       server({ type: "delegation.done", status: "completed", outputText: "已经交给 agent 了" }),
     ]);
-    expect(sent(effects).filter((message) => message.type === "delegation.response.create")).toHaveLength(1);
+    expect(
+      sent(effects).filter((message) => message.type === "delegation.response.create"),
+    ).toHaveLength(1);
   });
 
   it("answers an unknown tool with an error and runs nothing", () => {
@@ -171,7 +189,10 @@ describe("stepMuseCall delegation", () => {
       server({ type: "tool_call", callId: "call_9", name: "rm_rf", arguments: "{}" }),
     ]);
     expect(effects.some((effect) => effect.kind === "run_agent")).toBe(false);
-    expect(sent(effects)[0]).toMatchObject({ type: "delegation.item.create", item: { call_id: "call_9" } });
+    expect(sent(effects)[0]).toMatchObject({
+      type: "delegation.item.create",
+      item: { call_id: "call_9" },
+    });
   });
 
   it("injects the latest agent result as a developer instruction and asks Muse to speak", () => {
@@ -192,7 +213,10 @@ describe("stepMuseCall delegation", () => {
       },
     ]);
     const messages = sent(effects).filter((message) => message.type !== "delegation.item.create");
-    expect(messages.map((message) => message.type)).toEqual(["conversation.item.create", "response.create"]);
+    expect(messages.map((message) => message.type)).toEqual([
+      "conversation.item.create",
+      "response.create",
+    ]);
     const text = JSON.stringify(messages[0]);
     expect(text).toContain('"role":"developer"');
     expect(text).toContain("Two files.");
@@ -202,7 +226,10 @@ describe("stepMuseCall delegation", () => {
 });
 
 describe("stepMuseCall audio", () => {
-  const delta = (bytes: number): MuseServerEvent => ({ type: "audio.delta", audio: Buffer.alloc(bytes, 1) });
+  const delta = (bytes: number): MuseServerEvent => ({
+    type: "audio.delta",
+    audio: Buffer.alloc(bytes, 1),
+  });
 
   it("coalesces reply audio and closes the group when the reply audio ends", () => {
     const { effects } = run([
@@ -214,7 +241,9 @@ describe("stepMuseCall audio", () => {
       server({ type: "audio.done" }),
     ]);
     const chunks = audio(effects);
-    expect(chunks.map(({ chunkIndex, isLast, audio: bytes }) => [chunkIndex, isLast, bytes.length])).toEqual([
+    expect(
+      chunks.map(({ chunkIndex, isLast, audio: bytes }) => [chunkIndex, isLast, bytes.length]),
+    ).toEqual([
       [0, false, 5760],
       [1, true, 1920],
     ]);
@@ -256,7 +285,10 @@ describe("stepMuseCall audio", () => {
 
   it("resamples app input before appending it", () => {
     const state: MuseCallState = initialMuseCallState("call");
-    const { effects } = run([{ kind: "input_audio", pcm: pcm([0, 300, 600, 900]), sampleRate: 16000 }], state);
+    const { effects } = run(
+      [{ kind: "input_audio", pcm: pcm([0, 300, 600, 900]), sampleRate: 16000 }],
+      state,
+    );
     const [message] = sent(effects);
     expect(message.type).toBe("input_audio_buffer.append");
     expect(Buffer.from(message.audio as string, "base64").length).toBe(10);

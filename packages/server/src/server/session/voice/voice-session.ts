@@ -377,29 +377,44 @@ export class VoiceSession {
   /**
    * Handle voice mode toggle
    */
-  async handleSetVoiceMode(enabled: boolean, agentId?: string, requestId?: string): Promise<void> {
+  handleSetVoiceMode(enabled: boolean, agentId?: string, requestId?: string): Promise<void> {
+    if (enabled && this.museLive) return this.handleEnableMuseLive(agentId, requestId);
+    return this.handleSetLocalVoiceMode(enabled, agentId, requestId);
+  }
+
+  private async handleEnableMuseLive(agentId?: string, requestId?: string): Promise<void> {
+    let error: string | null = null;
+    try {
+      await this.enableMuseLive(this.parseVoiceTargetAgentId(agentId ?? "", "set_voice_mode"));
+    } catch (cause) {
+      this.sessionLogger.error({ err: cause, requestedAgentId: agentId }, "Muse voice mode failed");
+      if (!requestId) throw cause;
+      error = cause instanceof Error ? cause.message : "Failed to start Muse voice mode";
+    }
+    if (!requestId) return;
+    this.emit({
+      type: "set_voice_mode_response",
+      payload: {
+        requestId,
+        enabled: this.isVoiceMode,
+        agentId: this.voiceModeAgentId,
+        accepted: error === null,
+        error,
+      },
+    });
+  }
+
+  private async handleSetLocalVoiceMode(
+    enabled: boolean,
+    agentId?: string,
+    requestId?: string,
+  ): Promise<void> {
     const startedAt = Date.now();
     try {
       this.sessionLogger.info(
         { enabled, requestedAgentId: agentId ?? null, requestId: requestId ?? null },
         "set_voice_mode started",
       );
-      if (enabled && this.museLive) {
-        await this.enableMuseLive(this.parseVoiceTargetAgentId(agentId ?? "", "set_voice_mode"));
-        if (requestId) {
-          this.emit({
-            type: "set_voice_mode_response",
-            payload: {
-              requestId,
-              enabled: true,
-              agentId: this.voiceModeAgentId,
-              accepted: true,
-              error: null,
-            },
-          });
-        }
-        return;
-      }
       if (enabled) {
         const unavailable = this.resolveVoiceFeatureUnavailableContext("voice_mode");
         if (unavailable) {
@@ -857,7 +872,18 @@ export class VoiceSession {
     });
   }
 
-  async handleAudioChunk(
+  handleAudioChunk(
+    msg: Extract<SessionInboundMessage, { type: "voice_audio_chunk" }>,
+  ): Promise<void> {
+    if (this.isVoiceMode && this.museLive) {
+      // After Muse ends the call, audio is dropped until the app restarts voice mode.
+      this.museCall?.appendInput(msg.audio, msg.format || "audio/pcm;rate=16000");
+      return Promise.resolve();
+    }
+    return this.handleLocalAudioChunk(msg);
+  }
+
+  private async handleLocalAudioChunk(
     msg: Extract<SessionInboundMessage, { type: "voice_audio_chunk" }>,
   ): Promise<void> {
     if (!this.isVoiceMode) {
@@ -867,12 +893,6 @@ export class VoiceSession {
     }
 
     const chunkFormat = msg.format || "audio/wav";
-
-    if (this.isVoiceMode && this.museLive) {
-      // After Muse ends the call, audio is dropped until the app restarts voice mode.
-      this.museCall?.appendInput(msg.audio, chunkFormat);
-      return;
-    }
 
     if (this.isVoiceMode) {
       await this.forwardAudioChunkToVoiceTurn(msg, chunkFormat);
