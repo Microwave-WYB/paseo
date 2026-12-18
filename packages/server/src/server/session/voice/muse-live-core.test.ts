@@ -352,6 +352,31 @@ describe("stepMuseCall audio", () => {
   });
 });
 
+describe("stepMuseCall transcripts", () => {
+  const transcripts = (effects: MuseCallEffect[]) =>
+    effects.flatMap((effect) => (effect.kind === "transcript" ? [effect.entry] : []));
+
+  it("records what the user said and what the reply said once it ends", () => {
+    const { effects } = run([
+      server({ type: "user_transcript", text: " 列一下文件 " }),
+      server({ type: "user_transcript", text: "  " }),
+      server({ type: "response.created" }),
+      server({ type: "assistant_transcript", text: "好，我看一下。" }),
+      server({ type: "response.done", status: "completed" }),
+      server({ type: "response.created" }),
+      server({ type: "assistant_transcript", text: "看完了，有两个" }),
+      server({ type: "response.done", status: "cancelled" }),
+      server({ type: "response.created" }),
+      server({ type: "response.done", status: "completed" }),
+    ]);
+    expect(transcripts(effects)).toEqual([
+      { speaker: "user", text: "列一下文件", interrupted: false },
+      { speaker: "assistant", text: "好，我看一下。", interrupted: false },
+      { speaker: "assistant", text: "看完了，有两个", interrupted: true },
+    ]);
+  });
+});
+
 describe("toSpeakableText", () => {
   it("drops code blocks and markdown syntax", () => {
     expect(toSpeakableText("## Result\n- **ok** `a.ts`\n```sh\nls\n```\n[docs](http://x)")).toBe(

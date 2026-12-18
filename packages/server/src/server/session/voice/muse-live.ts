@@ -17,6 +17,7 @@ import {
   type MuseCallEvent,
   type MuseCallState,
   type MuseHandshakeOptions,
+  type MuseTranscriptEntry,
 } from "./muse-live-core.js";
 
 const INPUT_SAMPLE_RATE = 16000;
@@ -55,6 +56,7 @@ export interface MuseLiveCallOptions {
   briefing: MuseBriefing | null;
   emit: (message: SessionOutboundMessage) => void;
   runAgent: (text: string, signal: AbortSignal) => Promise<AgentTaskResult>;
+  onTranscript: (entry: MuseTranscriptEntry) => void;
   onClosed: (reason: string) => void;
 }
 
@@ -221,6 +223,9 @@ export class MuseLiveCall {
               error: error instanceof Error ? error.message : String(error),
             }),
         );
+        return;
+      case "transcript":
+        this.options.onTranscript(effect.entry);
         return;
       case "log":
         this.options.logger[effect.level](

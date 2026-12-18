@@ -28,7 +28,7 @@ import type { LocalSpeechModelId } from "../../speech/providers/local/models.js"
 import { toResolver, type Resolvable } from "../../speech/provider-resolver.js";
 import type { SpeechReadinessSnapshot, SpeechReadinessState } from "../../speech/speech-runtime.js";
 import { MuseLiveCall, type MuseLiveConfig } from "./muse-live.js";
-import type { AgentTaskResult, MuseBriefing } from "./muse-live-core.js";
+import type { AgentTaskResult, MuseBriefing, MuseTranscriptEntry } from "./muse-live-core.js";
 
 const PCM_SAMPLE_RATE = 16000;
 const PCM_CHANNELS = 1;
@@ -173,6 +173,7 @@ export interface VoiceSessionOptions {
     config: MuseLiveConfig;
     readBriefing(agentId: string): Promise<MuseBriefing>;
     delegateToAgent(agentId: string, text: string, signal: AbortSignal): Promise<AgentTaskResult>;
+    recordTranscript(agentId: string, entry: MuseTranscriptEntry): Promise<void>;
   };
 }
 
@@ -604,6 +605,11 @@ export class VoiceSession {
       briefing,
       emit: (msg) => this.emit(msg),
       runAgent: (text, signal) => museLive.delegateToAgent(agentId, text, signal),
+      onTranscript: (entry) => {
+        void museLive.recordTranscript(agentId, entry).catch((error: unknown) => {
+          this.sessionLogger.warn({ err: error, agentId }, "Failed to record Muse transcript");
+        });
+      },
       onClosed: (reason) => {
         if (this.museCall !== call) return;
         this.museCall = null;

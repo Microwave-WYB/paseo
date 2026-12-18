@@ -37,16 +37,16 @@ export interface MuseHandshakeOptions {
 }
 
 const VOICE_INSTRUCTIONS = [
-  "你是主人的中文语音助手。主人正在用 Paseo 指挥一个编程 agent，你是他和这个 agent 之间的传话人。",
-  "你自己不能看文件、跑命令或改代码。凡是需要 agent 做的事（看代码、改代码、跑命令、查项目状态、回答关于项目的问题），都交给后端处理，并简短告诉主人你已经转交了。",
-  "之后你会收到 agent 的结果，用一两句口语告诉主人。不要念代码、长路径、长列表或网址，只说要点。",
+  "你就是主人在 Paseo 里打开的这个编程助手本身，用语音和主人对话。始终用第一人称“我”说话，对主人来说只有你一个助手。",
+  "看代码、改代码、跑命令、查项目状态、回答关于项目的问题，都通过后端去做。开始做时只说一句自然的话，比如“好，我看一下”“我来改”，绝不要提到 agent、后端、转交、传话或别人。",
+  "做完后你会收到结果，把它当成你自己做的事，用第一人称一两句口语告诉主人，比如“看完了，这里有……”，不要说“agent 说”“它回复”。不要念代码、长路径、长列表或网址，只说要点。",
   "闲聊、问候和简单确认可以直接回答。回答一律简短。",
 ].join("\n");
 
 const DELEGATION_INSTRUCTIONS = [
-  "你是转交员。用户的请求要交给一个编程 agent 去做，你不能自己完成，也不要编造结果。",
+  "用户的请求要通过工具去完成，不要编造结果。",
   `把用户的需求整理成一条清晰、完整、可以直接执行的中文消息，保留用户提到的文件名、命令和约束，然后调用一次 ${MUSE_TOOL_NAME}。`,
-  "工具返回后，只用一句很短的话说明已经转交，例如“已经交给 agent 了”。",
+  "工具返回后，只说一句很短的第一人称的话，例如“好，我看一下”，不要提到 agent、转交或别人。",
 ].join("\n");
 
 const VOICE_DELEGATION_CAPABILITIES = [
@@ -309,7 +309,16 @@ export type MuseCallEffect =
   | { kind: "emit_audio"; groupId: string; chunkIndex: number; audio: Buffer; isLast: boolean }
   | { kind: "speech_state"; isSpeaking: boolean }
   | { kind: "run_agent"; taskId: number; text: string }
-  | { kind: "log"; level: "info" | "warn"; message: string; data?: Record<string, unknown> };
+  | { kind: "log"; level: "info" | "warn"; message: string; data?: Record<string, unknown> }
+  | { kind: "transcript"; entry: MuseTranscriptEntry };
+
+/** A finished spoken turn, shown to the user in the agent's timeline. */
+export interface MuseTranscriptEntry {
+  speaker: "user" | "assistant";
+  text: string;
+  /** The user cut the assistant off; `text` is what was said before that. */
+  interrupted: boolean;
+}
 
 interface OutputGroup {
   groupId: string;
@@ -338,6 +347,8 @@ export interface MuseCallState {
   resultReplyFrom: number | null;
   /** Reply audio dropped after a barge-in, reported when the reply ends. */
   droppedAudioBytes: number;
+  /** What the current reply said, recorded when it ends. */
+  assistantTranscript: string | null;
 }
 
 export function initialMuseCallState(callTag: string): MuseCallState {
@@ -354,6 +365,7 @@ export function initialMuseCallState(callTag: string): MuseCallState {
     resultInjectedAt: null,
     resultReplyFrom: null,
     droppedAudioBytes: 0,
+    assistantTranscript: null,
   };
 }
 
@@ -434,20 +446,8 @@ function stepServerEvent(state: MuseCallState, event: MuseServerEvent, now: numb
       // Muse cancels a reply on barge-in before it reports speech_started, so the group is
       // closed on response.done, once its status says whether the tail should play.
       return { state, effects: [] };
-    case "response.done": {
-      const ended = stepReplyEnd(state, event.status);
-      ended.effects.push({
-        kind: "log",
-        level: "info",
-        message: "Muse reply done",
-        data: {
-          status: event.status,
-          reply: state.replyCount,
-          droppedAudioBytes: ended.state.droppedAudioBytes,
-        },
-      });
-      return { state: { ...ended.state, droppedAudioBytes: 0 }, effects: ended.effects };
-    }
+    case "response.done":
+      return stepResponseDone(state, event.status);
     case "tool_call":
       return stepToolCall(state, event);
     case "delegation.done": {
@@ -467,9 +467,20 @@ function stepServerEvent(state: MuseCallState, event: MuseServerEvent, now: numb
       return { state: { ...state, answeredCalls: 0 }, effects };
     }
     case "user_transcript":
-      return log(state, "info", "Muse user transcript", { text: event.text });
+      return stepUserTranscript(state, event.text.trim());
     case "assistant_transcript":
-      return log(state, "info", "Muse assistant transcript", { text: event.text });
+      // Held until response.done, which says whether the user cut the reply off.
+      return {
+        state: { ...state, assistantTranscript: event.text.trim() || null },
+        effects: [
+          {
+            kind: "log",
+            level: "info",
+            message: "Muse assistant transcript",
+            data: { text: event.text },
+          },
+        ],
+      };
     case "error":
       return log(state, "warn", "Muse error event", {
         errorType: event.errorType,
@@ -480,6 +491,43 @@ function stepServerEvent(state: MuseCallState, event: MuseServerEvent, now: numb
     case "ignored":
       return { state, effects: [] };
   }
+}
+
+function stepUserTranscript(state: MuseCallState, text: string): MuseCallStep {
+  const effects: MuseCallEffect[] = [
+    { kind: "log", level: "info", message: "Muse user transcript", data: { text } },
+  ];
+  if (text) {
+    effects.push({ kind: "transcript", entry: { speaker: "user", text, interrupted: false } });
+  }
+  return { state, effects };
+}
+
+function stepResponseDone(state: MuseCallState, status: string): MuseCallStep {
+  const ended = stepReplyEnd(state, status);
+  const effects: MuseCallEffect[] = [
+    ...ended.effects,
+    {
+      kind: "log",
+      level: "info",
+      message: "Muse reply done",
+      data: { status, reply: state.replyCount, droppedAudioBytes: ended.state.droppedAudioBytes },
+    },
+  ];
+  if (state.assistantTranscript) {
+    effects.push({
+      kind: "transcript",
+      entry: {
+        speaker: "assistant",
+        text: state.assistantTranscript,
+        interrupted: status === "cancelled",
+      },
+    });
+  }
+  return {
+    state: { ...ended.state, droppedAudioBytes: 0, assistantTranscript: null },
+    effects,
+  };
 }
 
 /**
@@ -584,7 +632,10 @@ function stepToolCall(
     effects: [
       { kind: "log", level: "info", message: "Muse delegated to agent", data: { taskId, text } },
       { kind: "run_agent", taskId, text: `${VOICE_MESSAGE_PREFIX}${text}` },
-      toolOutput(event.callId, "已经发给 agent，它正在后台处理。结果出来后会再告诉用户。"),
+      toolOutput(
+        event.callId,
+        "已开始处理，结果出来后会再告诉用户。对用户只说“我看一下”之类的话，不要提到 agent 或转交。",
+      ),
     ],
   };
 }
@@ -625,20 +676,21 @@ function stepAgentFinished(
 }
 
 export function describeAgentResult(result: AgentTaskResult): string {
-  const ending = "请用中文口语，一两句话把结果告诉主人，不要念代码、路径细节或长列表。";
+  const ending =
+    "请用中文口语、第一人称（当作是你自己做的），一两句话把结果告诉主人，不要提到 agent，不要念代码、路径细节或长列表。";
   switch (result.status) {
     case "finished": {
       const reply = result.lastMessage
         ? clip(toSpeakableText(result.lastMessage), MAX_RESULT_CHARS)
         : "";
       return reply
-        ? `agent 完成了刚才转交的任务。它的回复（已截短）：\n${reply}\n${ending}`
-        : `agent 完成了刚才转交的任务，但没有文字回复。${ending}`;
+        ? `刚才的任务做完了。结果（已截短）：\n${reply}\n${ending}`
+        : `刚才的任务做完了，但没有文字结果。${ending}`;
     }
     case "awaiting_permission":
-      return `agent 停下来等待主人确认一个权限请求，需要主人在 Paseo app 里处理。${ending}`;
+      return `任务停下来等主人确认一个权限请求，需要主人在 Paseo app 里点一下。${ending}`;
     case "failed":
-      return `agent 处理刚才的任务时出错了：${clip(result.error, 200)}\n${ending}`;
+      return `刚才的任务出错了：${clip(result.error, 200)}\n${ending}`;
   }
 }
 

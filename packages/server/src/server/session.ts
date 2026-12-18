@@ -250,7 +250,11 @@ import { wrapSpokenInput } from "./voice-config.js";
 import { ProjectIconReader, ProjectIconStore } from "../utils/project-custom-icon.js";
 import { VoiceSessions } from "./session/voice/index.js";
 import { resolveMuseLiveConfig } from "./session/voice/muse-live.js";
-import type { AgentTaskResult, MuseBriefing } from "./session/voice/muse-live-core.js";
+import type {
+  AgentTaskResult,
+  MuseBriefing,
+  MuseTranscriptEntry,
+} from "./session/voice/muse-live-core.js";
 import { lastAssistantMessageText } from "./agent/assistant-message.js";
 import { CheckoutSession } from "./session/checkout/checkout-session.js";
 import { createWorkspaceGitObserverService } from "./session/workspace-git-observer/workspace-git-observer-service.js";
@@ -2318,7 +2322,20 @@ export class Session {
       readBriefing: (agentId: string) => this.readMuseBriefing(agentId),
       delegateToAgent: (agentId: string, text: string, signal: AbortSignal) =>
         this.delegateVoiceRequest(agentId, text, signal),
+      recordTranscript: (agentId: string, entry: MuseTranscriptEntry) =>
+        this.recordVoiceTranscript(agentId, entry),
     };
+  }
+
+  /** Spoken turns go to the timeline as notices, which the agent's provider never sees. */
+  private async recordVoiceTranscript(agentId: string, entry: MuseTranscriptEntry): Promise<void> {
+    const speaker = entry.speaker === "user" ? "你" : "助手";
+    const suffix = entry.interrupted ? "（被打断）" : "";
+    await this.agentManager.appendTimelineItem(agentId, {
+      type: "notification",
+      level: "info",
+      message: `${speaker}：${entry.text}${suffix}`,
+    });
   }
 
   private async readMuseBriefing(agentId: string): Promise<MuseBriefing> {
