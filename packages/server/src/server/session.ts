@@ -250,12 +250,8 @@ import { wrapSpokenInput } from "./voice-config.js";
 import { ProjectIconReader, ProjectIconStore } from "../utils/project-custom-icon.js";
 import { VoiceSessions } from "./session/voice/index.js";
 import { resolveMuseLiveConfig } from "./session/voice/muse-live.js";
-import type {
-  AgentTaskResult,
-  MuseBriefing,
-  MuseTranscriptEntry,
-} from "./session/voice/muse-live-core.js";
-import { lastAssistantMessageText } from "./agent/assistant-message.js";
+import type { AgentTaskResult, MuseTranscriptEntry } from "./session/voice/muse-live-core.js";
+import { describeAgentActivity, type AgentContextSnapshot } from "./session/voice/muse-context.js";
 import { CheckoutSession } from "./session/checkout/checkout-session.js";
 import { createWorkspaceGitObserverService } from "./session/workspace-git-observer/workspace-git-observer-service.js";
 import {
@@ -2319,7 +2315,16 @@ export class Session {
     if (!config) return undefined;
     return {
       config,
-      readBriefing: (agentId: string) => this.readMuseBriefing(agentId),
+      readContext: (agentId: string) => this.readMuseContext(agentId),
+      watchAgent: (agentId: string, listener: (line: string, endsTurn: boolean) => void) =>
+        this.agentManager.subscribe(
+          (event) => {
+            if (event.type !== "agent_stream" || event.agentId !== agentId) return;
+            const line = describeAgentActivity(event.event);
+            if (line) listener(line, event.event.type === "turn_completed");
+          },
+          { agentId, replayState: false },
+        ),
       delegateToAgent: (agentId: string, text: string, signal: AbortSignal) =>
         this.delegateVoiceRequest(agentId, text, signal),
       recordTranscript: (agentId: string, entry: MuseTranscriptEntry) =>
@@ -2338,18 +2343,24 @@ export class Session {
     });
   }
 
-  private async readMuseBriefing(agentId: string): Promise<MuseBriefing> {
+  /** The agent's state and timeline tail, read without touching the agent. */
+  private async readMuseContext(agentId: string): Promise<AgentContextSnapshot> {
     const stored = await this.agentStorage.get(agentId);
-    const page = await this.agentManager.fetchTimeline(agentId, { limit: 64, direction: "tail" });
-    const lastUser = page.rows.findLast((row) => row.item.type === "user_message")?.item;
-    let agentState: MuseBriefing["agentState"] = "idle";
-    if (this.agentManager.hasPendingPermissions(agentId)) agentState = "awaiting approval";
-    else if (this.hasActiveAgentRun(agentId)) agentState = "working";
+    const agent = this.agentManager.getAgent(agentId);
+    const page = await this.agentManager.fetchTimeline(agentId, { limit: 120, direction: "tail" });
+    const pendingPermissions =
+      agent && "pendingPermissions" in agent
+        ? [...agent.pendingPermissions.values()].map(
+            (request) => request.title ?? request.description ?? request.name,
+          )
+        : [];
     return {
-      agentTitle: stored?.title ?? this.agentManager.getAgent(agentId)?.config.title ?? null,
-      agentState,
-      lastUserMessage: lastUser?.type === "user_message" ? lastUser.text : null,
-      lastAgentMessage: lastAssistantMessageText(page.rows),
+      title: stored?.title ?? agent?.config.title ?? null,
+      cwd: agent?.config.cwd ?? stored?.cwd ?? null,
+      running: this.hasActiveAgentRun(agentId),
+      pendingPermissions,
+      rows: page.rows.map((row) => ({ timestamp: row.timestamp, item: row.item })),
+      now: Date.now(),
     };
   }
 

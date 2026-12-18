@@ -49,21 +49,21 @@ const toolCall = (callId: string, text: string): MuseServerEvent => ({
 });
 
 describe("buildMuseHandshake", () => {
-  it("declares one delegated tool, the Chinese voice and the agent briefing", () => {
+  it("declares both tools, the Chinese voice, the background and earlier turns", () => {
     const handshake = buildMuseHandshake({
       apiKey: "key",
       voice: "summit",
       delegationModel: "muse-ember-1.1",
       endpointingDelayMs: 600,
-      briefing: {
-        agentTitle: "Fix login",
-        agentState: "idle",
-        lastUserMessage: "Fix the login bug",
-        lastAgentMessage: "Done. See ```ts\ncode\n```",
-      },
+      background: "## 背景\n- 项目：Fix login",
+      preseededHistory: [
+        { role: "user", text: "Fix the login bug" },
+        { role: "assistant", text: "Done." },
+      ],
     }) as {
       authorization: { access_token: string };
       session: {
+        instructions: string;
         audio: { output: { voice: string } };
         delegation: { type: string; responses: { tools: Array<{ name: string }> } };
         preseeded_history: Array<{ role: string; text: string }>;
@@ -74,12 +74,25 @@ describe("buildMuseHandshake", () => {
     expect(handshake.session.delegation.type).toBe("RESPONSES");
     expect(handshake.session.delegation.responses.tools.map((tool) => tool.name)).toEqual([
       "send_to_agent",
+      "read_context",
     ]);
-    const [history] = handshake.session.preseeded_history;
-    expect(history.role).toBe("developer");
-    expect(history.text).toContain("Fix login");
-    expect(history.text).toContain("Fix the login bug");
-    expect(history.text).not.toContain("code");
+    expect(handshake.session.instructions).toContain("项目：Fix login");
+    expect(handshake.session.preseeded_history).toEqual([
+      { role: "user", text: "Fix the login bug" },
+      { role: "assistant", text: "Done." },
+    ]);
+  });
+
+  it("leaves out an empty history", () => {
+    const handshake = buildMuseHandshake({
+      apiKey: "key",
+      voice: "summit",
+      delegationModel: "muse-ember-1.1",
+      endpointingDelayMs: 600,
+      background: null,
+      preseededHistory: [],
+    }) as { session: Record<string, unknown> };
+    expect(handshake.session).not.toHaveProperty("preseeded_history");
   });
 });
 
@@ -170,7 +183,7 @@ describe("stepMuseCall delegation", () => {
     expect(sent(effects)[0]).toMatchObject({
       item: { type: "function_call_output", call_id: "call_1", output: { type: "text" } },
     });
-    expect(state.answeredCalls).toBe(0);
+    expect(state.step.calls).toEqual([]);
   });
 
   it("does not continue a step that ended with the voice model's answer", () => {
@@ -337,7 +350,14 @@ describe("stepMuseCall audio", () => {
     const latency = effects.flatMap((effect) =>
       effect.kind === "log" && effect.message === "Muse first reply audio" ? [effect.data] : [],
     );
-    expect(latency).toEqual([{ reply: 2, sinceUserTurnEndMs: null, sinceResultInjectedMs: 700 }]);
+    expect(latency).toEqual([
+      {
+        reply: 2,
+        sinceUserTurnEndMs: null,
+        sinceResultInjectedMs: 700,
+        sinceContextCalledMs: null,
+      },
+    ]);
   });
 
   it("resamples app input before appending it", () => {
@@ -381,6 +401,156 @@ describe("toSpeakableText", () => {
   it("drops code blocks and markdown syntax", () => {
     expect(toSpeakableText("## Result\n- **ok** `a.ts`\n```sh\nls\n```\n[docs](http://x)")).toBe(
       "Result · ok a.ts （代码略） docs",
+    );
+  });
+});
+
+describe("stepMuseCall read_context", () => {
+  const contextCall = (callId: string, detail: string): MuseServerEvent => ({
+    type: "tool_call",
+    callId,
+    name: "read_context",
+    arguments: JSON.stringify({ detail }),
+  });
+
+  it("reads the context without running the agent and continues after the answer", () => {
+    const asked = run([
+      server(contextCall("call_1", "status"), 1000),
+      server({ type: "delegation.done", status: "completed", outputText: null }, 1010),
+    ]);
+    expect(asked.effects).toContainEqual({
+      kind: "read_context",
+      callId: "call_1",
+      detail: "status",
+    });
+    expect(asked.effects.some((effect) => effect.kind === "run_agent")).toBe(false);
+    // The step ended before the read finished: nothing is continued yet.
+    expect(sent(asked.effects)).toEqual([]);
+
+    const answered = run(
+      [{ kind: "context_read", callId: "call_1", text: "正在运行命令 sleep 60", now: 1030 }],
+      asked.state,
+    );
+    expect(sent(answered.effects)).toEqual([
+      {
+        type: "delegation.item.create",
+        item: {
+          type: "function_call_output",
+          call_id: "call_1",
+          output: { type: "text", value: "正在运行命令 sleep 60" },
+        },
+      },
+      { type: "delegation.response.create" },
+    ]);
+    expect(answered.effects).toContainEqual(
+      expect.objectContaining({
+        message: "Muse context answered",
+        data: expect.objectContaining({ readMs: 30 }),
+      }),
+    );
+  });
+
+  it("sends outputs in call order when a later call is answered first", () => {
+    const { effects } = run([
+      server(contextCall("call_1", "recent")),
+      server(toolCall("call_2", "跑测试")),
+      server({ type: "delegation.done", status: "completed", outputText: null }),
+      { kind: "context_read", callId: "call_1", text: "最近的对话", now: 5 },
+    ]);
+    expect(
+      sent(effects).map((message) =>
+        message.type === "delegation.item.create"
+          ? (message.item as { call_id: string }).call_id
+          : message.type,
+      ),
+    ).toEqual(["call_1", "call_2", "delegation.response.create"]);
+  });
+
+  it("measures the answer from the read_context call to the first audio of the next reply", () => {
+    const { effects } = run([
+      server({ type: "response.created" }, 900),
+      server(contextCall("call_1", "status"), 1000),
+      server({ type: "delegation.done", status: "completed", outputText: null }, 1001),
+      { kind: "context_read", callId: "call_1", text: "空闲", now: 1002 },
+      // The acknowledgement already playing is not the answer.
+      server({ type: "audio.delta", audio: Buffer.alloc(9600) }, 1200),
+      server({ type: "response.done", status: "completed" }, 1300),
+      server({ type: "response.created" }, 1700),
+      server({ type: "audio.delta", audio: Buffer.alloc(9600) }, 2500),
+    ]);
+    const measured = effects.flatMap((effect) =>
+      effect.kind === "log" && effect.message === "Muse first reply audio"
+        ? [effect.data?.sinceContextCalledMs]
+        : [],
+    );
+    expect(measured).toEqual([1500]);
+  });
+
+  it("treats an unknown detail as status", () => {
+    const { effects } = run([server(contextCall("call_1", "everything"))]);
+    expect(effects).toContainEqual({ kind: "read_context", callId: "call_1", detail: "status" });
+  });
+
+  it("drops a step the server cancelled", () => {
+    const { state, effects } = run([
+      server(contextCall("call_1", "status")),
+      server({ type: "delegation.done", status: "superseded", outputText: null }),
+      { kind: "context_read", callId: "call_1", text: "late", now: 1 },
+    ]);
+    expect(sent(effects)).toEqual([]);
+    expect(state.step.calls).toEqual([]);
+  });
+});
+
+describe("stepMuseCall silent sync", () => {
+  const activity = (line: string, now: number, endsTurn = false): MuseCallEvent => ({
+    kind: "agent_activity",
+    line,
+    endsTurn,
+    now,
+  });
+  const synced = (effects: MuseCallEffect[]) =>
+    sent(effects).map((message) => {
+      expect(message.type).toBe("conversation.item.create");
+      const item = message.item as { role: string; content: Array<{ text: string }> };
+      expect(item.role).toBe("developer");
+      return item.content[0].text;
+    });
+
+  it("sends the first line at once and never asks Muse to reply", () => {
+    const { effects } = run([activity("开始运行命令 sleep 60", 0)]);
+    const [text] = synced(effects);
+    expect(text).toContain("开始运行命令 sleep 60");
+    expect(sent(effects).some((message) => message.type === "response.create")).toBe(false);
+  });
+
+  it("merges lines that arrive within the interval into one item", () => {
+    const first = run([activity("开始处理一条新消息", 0), activity("开始读 main.py", 1000)]);
+    expect(synced(first.effects)).toHaveLength(1);
+    expect(first.effects).toContainEqual({ kind: "schedule_sync", delayMs: 4000 });
+
+    const later = run(
+      [
+        activity("完成读 main.py", 2000),
+        activity("完成读 main.py", 2500),
+        { kind: "sync_due", now: 5000 },
+      ],
+      first.state,
+    );
+    // No second timer while one is pending; repeated lines collapse.
+    expect(later.effects.filter((effect) => effect.kind === "schedule_sync")).toEqual([]);
+    expect(synced(later.effects)).toEqual([
+      expect.stringMatching(/开始读 main\.py；完成读 main\.py$/),
+    ]);
+  });
+
+  it("skips the end of a voice task, whose result is spoken instead", () => {
+    const { effects } = run([
+      server(toolCall("call_1", "跑测试")),
+      activity("这一轮做完了", 0, true),
+    ]);
+    expect(sent(effects).some((message) => message.type === "conversation.item.create")).toBe(
+      false,
     );
   });
 });

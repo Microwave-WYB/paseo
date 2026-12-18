@@ -8,6 +8,7 @@ export const MUSE_MODEL = "muse-realtime-voice-1.0";
 export const MUSE_URL = "wss://api.meta.ai/v1/voice/realtime";
 export const MUSE_SAMPLE_RATE = 24000;
 export const MUSE_TOOL_NAME = "send_to_agent";
+export const MUSE_CONTEXT_TOOL_NAME = "read_context";
 export const VOICE_MESSAGE_PREFIX = "[voice] ";
 
 /** First output chunk of a reply is small so playback starts sooner. */
@@ -16,16 +17,18 @@ const OUTPUT_CHUNK_BYTES = (MUSE_SAMPLE_RATE * 2 * 200) / 1000;
 /** 20 ms of silence closes a reply whose audio was already flushed. */
 const CLOSING_SILENCE = Buffer.alloc((MUSE_SAMPLE_RATE * 2 * 20) / 1000);
 const MAX_RESULT_CHARS = 600;
-const MAX_BRIEFING_MESSAGE_CHARS = 400;
+/** Progress lines are merged and sent at most this often. */
+export const SYNC_INTERVAL_MS = 5000;
+const MAX_SYNC_CHARS = 300;
+const SYNC_PREFIX = "（后台进展，记下即可，不要回应，也不要主动说出来）";
 
 // ---------------------------------------------------------------------------
 // Handshake
 
-export interface MuseBriefing {
-  agentTitle: string | null;
-  agentState: "working" | "idle" | "awaiting approval";
-  lastUserMessage: string | null;
-  lastAgentMessage: string | null;
+/** A turn from before the call, replayed so Muse can answer about it. */
+export interface MusePreseededTurn {
+  role: "user" | "assistant";
+  text: string;
 }
 
 export interface MuseHandshakeOptions {
@@ -33,36 +36,43 @@ export interface MuseHandshakeOptions {
   voice: string;
   delegationModel: string;
   endpointingDelayMs: 200 | 400 | 600 | 800 | 1000;
-  briefing: MuseBriefing | null;
+  /** Opening background appended to the instructions. */
+  background: string | null;
+  preseededHistory: MusePreseededTurn[];
 }
 
 const VOICE_INSTRUCTIONS = [
-  "你就是主人在 Paseo 里打开的这个编程助手本身，用语音和主人对话。始终用第一人称“我”说话，对主人来说只有你一个助手。",
-  "看代码、改代码、跑命令、查项目状态、回答关于项目的问题，都通过后端去做。开始做时只说一句自然的话，比如“好，我看一下”“我来改”，绝不要提到 agent、后端、转交、传话或别人。",
-  "做完后你会收到结果，把它当成你自己做的事，用第一人称一两句口语告诉主人，比如“看完了，这里有……”，不要说“agent 说”“它回复”。不要念代码、长路径、长列表或网址，只说要点。",
-  "闲聊、问候和简单确认可以直接回答。回答一律简短。",
+  "你就是主人在 Paseo 里打开的这个编程助手本身，用语音和主人对话。始终用第一人称“我”说话，对主人来说只有你一个助手。绝不要提到 agent、后端、转交、传话或别人。",
+  "主人问进度、状态、刚才做了什么、结果怎么样，你要先查一下当前情况再回答（这是只读的，不会打断手上的工作）；不要为了回答这类问题去重新做事。",
+  "主人要看代码、改代码、跑命令、查项目里的东西，就去做。开始做时只说一句自然的话，比如“好，我看一下”“我来改”。",
+  "做完后你会收到结果，把它当成你自己做的事，用第一人称一两句口语告诉主人，比如“看完了，这里有……”。不要念代码、长路径、长列表或网址，只说要点。",
+  "你会不时收到以“（后台进展”开头的消息，那是你手上工作的最新进展：记住它，用来回答主人的问题，但不要回应，也不要主动播报。",
+  "下面的背景和之前的对话是通话开始时的情况，开场不要主动复述，主人问起再说。闲聊、问候和简单确认可以直接回答。回答一律简短。",
 ].join("\n");
 
 const DELEGATION_INSTRUCTIONS = [
-  "用户的请求要通过工具去完成，不要编造结果。",
-  `把用户的需求整理成一条清晰、完整、可以直接执行的中文消息，保留用户提到的文件名、命令和约束，然后调用一次 ${MUSE_TOOL_NAME}。`,
-  "工具返回后，只说一句很短的第一人称的话，例如“好，我看一下”，不要提到 agent、转交或别人。",
+  "你替主人的编程助手干活，主人看到的始终是同一个助手，所以说话用第一人称“我”，不要提到 agent、工具、后端或别人，不要编造结果。",
+  `主人问进度、状态、刚才做了什么、结果是什么：调用 ${MUSE_CONTEXT_TOOL_NAME}（问现在的情况用 detail="status"，问之前聊过或做过什么用 detail="recent"），然后根据返回内容用一两句口语直接回答，例如“还在跑那个命令，已经四十多秒了”。不要为此调用 ${MUSE_TOOL_NAME}。`,
+  `主人要真正做事（看代码、改代码、跑命令、查文件）：把需求整理成一条清晰、完整、可以直接执行的中文消息，保留文件名、命令和约束，调用一次 ${MUSE_TOOL_NAME}。它返回后，只回复“嗯”一个字，不要再说别的，因为你已经告诉主人你在做了。`,
 ].join("\n");
 
 const VOICE_DELEGATION_CAPABILITIES = [
   "## Delegated Backend Capabilities",
   "",
   "The backend can use these tools:",
-  `- \`${MUSE_TOOL_NAME}\`: Hand the user's request to the coding agent that is open in Paseo. The agent can read and edit code, run shell commands, inspect files and the project, and answer questions about the project.`,
+  `- \`${MUSE_CONTEXT_TOOL_NAME}\`: Read-only. Look up what the coding agent is doing right now (running or idle, current step, pending permission, latest result) or what was discussed recently. Use it to answer questions about progress or status; it never interrupts the work.`,
+  `- \`${MUSE_TOOL_NAME}\`: Hand a request to the coding agent that is open in Paseo. The agent can read and edit code, run shell commands, inspect files and the project. Use it only when the user wants something done, not to ask about progress.`,
 ].join("\n");
 
 export function buildMuseHandshake(options: MuseHandshakeOptions): Record<string, unknown> {
-  const briefing = options.briefing ? formatBriefing(options.briefing) : null;
+  const instructions = options.background
+    ? `${VOICE_INSTRUCTIONS}\n\n${options.background}`
+    : VOICE_INSTRUCTIONS;
   return {
     model: MUSE_MODEL,
     authorization: { access_token: options.apiKey },
     session: {
-      instructions: VOICE_INSTRUCTIONS,
+      instructions,
       audio: {
         input: {
           format: { type: "audio/pcm", rate: MUSE_SAMPLE_RATE },
@@ -103,41 +113,32 @@ export function buildMuseHandshake(options: MuseHandshakeOptions): Record<string
                 required: ["text"],
               },
             },
+            {
+              type: "function",
+              name: MUSE_CONTEXT_TOOL_NAME,
+              description:
+                "Read-only look at the coding agent: whether it is working, its current step, pending permission requests and its latest result (status), or the recent conversation (recent). Does not interrupt the agent.",
+              parameters: {
+                type: "object",
+                properties: {
+                  detail: {
+                    type: "string",
+                    enum: ["status", "recent"],
+                    description: "status: what is happening now. recent: the last few exchanges.",
+                  },
+                },
+                required: ["detail"],
+              },
+            },
           ],
         },
       },
       delegation_instructions: VOICE_DELEGATION_CAPABILITIES,
-      ...(briefing ? { preseeded_history: [{ role: "developer", text: briefing }] } : {}),
+      ...(options.preseededHistory.length > 0
+        ? { preseeded_history: options.preseededHistory }
+        : {}),
     },
   };
-}
-
-export function formatBriefing(briefing: MuseBriefing): string {
-  const lines = [
-    `当前打开的 agent：${briefing.agentTitle?.trim() || "（无标题）"}。状态：${formatAgentState(briefing.agentState)}。`,
-  ];
-  if (briefing.lastUserMessage) {
-    lines.push(
-      `主人最近发给 agent 的消息：${clip(briefing.lastUserMessage, MAX_BRIEFING_MESSAGE_CHARS)}`,
-    );
-  }
-  if (briefing.lastAgentMessage) {
-    lines.push(
-      `agent 最近的回复：${clip(toSpeakableText(briefing.lastAgentMessage), MAX_BRIEFING_MESSAGE_CHARS)}`,
-    );
-  }
-  return lines.join("\n");
-}
-
-function formatAgentState(state: MuseBriefing["agentState"]): string {
-  switch (state) {
-    case "working":
-      return "正在工作";
-    case "idle":
-      return "空闲";
-    case "awaiting approval":
-      return "等待权限确认";
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -297,10 +298,16 @@ export type AgentTaskResult =
   | { status: "awaiting_permission"; lastMessage: string | null }
   | { status: "failed"; error: string };
 
+export type MuseContextDetail = "status" | "recent";
+
 export type MuseCallEvent =
   | { kind: "server"; event: MuseServerEvent; now: number }
   | { kind: "input_audio"; pcm: Buffer; sampleRate: number }
-  | { kind: "agent_finished"; taskId: number; result: AgentTaskResult; now: number };
+  | { kind: "agent_finished"; taskId: number; result: AgentTaskResult; now: number }
+  | { kind: "context_read"; callId: string; text: string; now: number }
+  /** A progress line from the agent; `endsTurn` lines repeat what a task result already says. */
+  | { kind: "agent_activity"; line: string; endsTurn: boolean; now: number }
+  | { kind: "sync_due"; now: number };
 
 export type MuseClientMessage = { type: string } & Record<string, unknown>;
 
@@ -309,6 +316,8 @@ export type MuseCallEffect =
   | { kind: "emit_audio"; groupId: string; chunkIndex: number; audio: Buffer; isLast: boolean }
   | { kind: "speech_state"; isSpeaking: boolean }
   | { kind: "run_agent"; taskId: number; text: string }
+  | { kind: "read_context"; callId: string; detail: MuseContextDetail }
+  | { kind: "schedule_sync"; delayMs: number }
   | { kind: "log"; level: "info" | "warn"; message: string; data?: Record<string, unknown> }
   | { kind: "transcript"; entry: MuseTranscriptEntry };
 
@@ -327,6 +336,19 @@ interface OutputGroup {
   pendingBytes: number;
 }
 
+/** Tool calls of one delegation step; outputs go back in call order. */
+interface DelegationStep {
+  calls: Array<{ callId: string; output: string | null; sent: boolean }>;
+  /** The step's `delegation.response.done` arrived; continue once every output is sent. */
+  ended: boolean;
+}
+
+interface SyncState {
+  lines: string[];
+  lastSentAt: number | null;
+  timerPending: boolean;
+}
+
 export interface MuseCallState {
   callTag: string;
   resampler: ResamplerState;
@@ -335,8 +357,14 @@ export interface MuseCallState {
   /** After the user barges in, reply audio is dropped until the next reply starts. */
   dropAudio: boolean;
   replyCount: number;
-  /** Tool calls answered in the current delegation step, awaiting `delegation.response.create`. */
-  answeredCalls: number;
+  step: DelegationStep;
+  sync: SyncState;
+  /** When `read_context` was called, for its answer latency. */
+  contextCalledAt: number | null;
+  /** Call time of a `read_context` that was answered, until the next reply is created. */
+  contextAnsweredFrom: number | null;
+  /** Call time carried by the first reply created after the context was answered. */
+  contextReplyFrom: number | null;
   nextTaskId: number;
   latestTaskId: number | null;
   /** When the user's last turn ended, for first-audio latency. */
@@ -351,6 +379,8 @@ export interface MuseCallState {
   assistantTranscript: string | null;
 }
 
+const EMPTY_STEP: DelegationStep = { calls: [], ended: false };
+
 export function initialMuseCallState(callTag: string): MuseCallState {
   return {
     callTag,
@@ -358,7 +388,11 @@ export function initialMuseCallState(callTag: string): MuseCallState {
     output: null,
     dropAudio: false,
     replyCount: 0,
-    answeredCalls: 0,
+    step: EMPTY_STEP,
+    sync: { lines: [], lastSentAt: null, timerPending: false },
+    contextCalledAt: null,
+    contextAnsweredFrom: null,
+    contextReplyFrom: null,
     nextTaskId: 1,
     latestTaskId: null,
     turnEndedAt: null,
@@ -382,6 +416,12 @@ export function stepMuseCall(state: MuseCallState, event: MuseCallEvent): MuseCa
       return stepAgentFinished(state, event.taskId, event.result, event.now);
     case "server":
       return stepServerEvent(state, event.event, event.now);
+    case "context_read":
+      return stepContextRead(state, event.callId, event.text, event.now);
+    case "agent_activity":
+      return stepAgentActivity(state, event.line, event.endsTurn, event.now);
+    case "sync_due":
+      return flushSync({ ...state, sync: { ...state.sync, timerPending: false } }, event.now);
   }
 }
 
@@ -436,6 +476,8 @@ function stepServerEvent(state: MuseCallState, event: MuseServerEvent, now: numb
           output: newOutputGroup(state.callTag, replyCount),
           resultInjectedAt: null,
           resultReplyFrom: state.resultInjectedAt,
+          contextAnsweredFrom: null,
+          contextReplyFrom: state.contextAnsweredFrom,
         },
         effects: [],
       };
@@ -449,23 +491,9 @@ function stepServerEvent(state: MuseCallState, event: MuseServerEvent, now: numb
     case "response.done":
       return stepResponseDone(state, event.status);
     case "tool_call":
-      return stepToolCall(state, event);
-    case "delegation.done": {
-      const effects: MuseCallEffect[] = [
-        {
-          kind: "log",
-          level: "info",
-          message: "Muse delegation step done",
-          data: { status: event.status, outputText: event.outputText },
-        },
-      ];
-      // A step that called tools ends without output_text; continue it once its calls are answered.
-      const stepEnded = ["cancelled", "superseded", "failed"].includes(event.status);
-      if (state.answeredCalls > 0 && event.outputText === null && !stepEnded) {
-        effects.push({ kind: "send", message: { type: "delegation.response.create" } });
-      }
-      return { state: { ...state, answeredCalls: 0 }, effects };
-    }
+      return stepToolCall(state, event, now);
+    case "delegation.done":
+      return stepDelegationDone(state, event);
     case "user_transcript":
       return stepUserTranscript(state, event.text.trim());
     case "assistant_transcript":
@@ -560,7 +588,11 @@ function stepAudioDelta(state: MuseCallState, audio: Buffer, now: number): MuseC
   if (audio.length === 0) return { state, effects: [] };
   const effects: MuseCallEffect[] = [];
   let next = state;
-  if (state.turnEndedAt !== null || state.resultReplyFrom !== null) {
+  if (
+    state.turnEndedAt !== null ||
+    state.resultReplyFrom !== null ||
+    state.contextReplyFrom !== null
+  ) {
     effects.push({
       kind: "log",
       level: "info",
@@ -569,9 +601,10 @@ function stepAudioDelta(state: MuseCallState, audio: Buffer, now: number): MuseC
         reply: state.replyCount,
         sinceUserTurnEndMs: state.turnEndedAt === null ? null : now - state.turnEndedAt,
         sinceResultInjectedMs: state.resultReplyFrom === null ? null : now - state.resultReplyFrom,
+        sinceContextCalledMs: state.contextReplyFrom === null ? null : now - state.contextReplyFrom,
       },
     });
-    next = { ...next, turnEndedAt: null, resultReplyFrom: null };
+    next = { ...next, turnEndedAt: null, resultReplyFrom: null, contextReplyFrom: null };
   }
   const replyCount = next.output ? next.replyCount : next.replyCount + 1;
   const group = next.output ?? newOutputGroup(next.callTag, replyCount);
@@ -601,15 +634,28 @@ function stepAudioDelta(state: MuseCallState, audio: Buffer, now: number): MuseC
 function stepToolCall(
   state: MuseCallState,
   event: Extract<MuseServerEvent, { type: "tool_call" }>,
+  now: number,
 ): MuseCallStep {
+  if (event.name === MUSE_CONTEXT_TOOL_NAME) {
+    const detail = parseContextDetail(event.arguments);
+    const step = { ...state.step, calls: [...state.step.calls, pendingCall(event.callId)] };
+    return {
+      state: { ...state, step, contextCalledAt: now },
+      effects: [
+        { kind: "log", level: "info", message: "Muse read context", data: { detail } },
+        { kind: "read_context", callId: event.callId, detail },
+      ],
+    };
+  }
   const text = event.name === MUSE_TOOL_NAME ? parseToolText(event.arguments) : null;
   if (!text) {
     const reason =
       event.name === MUSE_TOOL_NAME
         ? "错误：text 参数为空。"
         : `错误：没有名为 ${event.name} 的工具。`;
+    const answered = answerCall(addCall(state, event.callId), event.callId, reason);
     return {
-      state: { ...state, answeredCalls: state.answeredCalls + 1 },
+      state: answered.state,
       effects: [
         {
           kind: "log",
@@ -617,25 +663,172 @@ function stepToolCall(
           message: "Muse tool call rejected",
           data: { name: event.name },
         },
-        toolOutput(event.callId, reason),
+        ...answered.effects,
       ],
     };
   }
   const taskId = state.nextTaskId;
+  const answered = answerCall(
+    { ...addCall(state, event.callId), nextTaskId: taskId + 1, latestTaskId: taskId },
+    event.callId,
+    "已开始处理，结果出来后会再告诉主人。你只回复“嗯”。",
+  );
   return {
-    state: {
-      ...state,
-      answeredCalls: state.answeredCalls + 1,
-      nextTaskId: taskId + 1,
-      latestTaskId: taskId,
-    },
+    state: answered.state,
     effects: [
       { kind: "log", level: "info", message: "Muse delegated to agent", data: { taskId, text } },
       { kind: "run_agent", taskId, text: `${VOICE_MESSAGE_PREFIX}${text}` },
-      toolOutput(
-        event.callId,
-        "已开始处理，结果出来后会再告诉用户。对用户只说“我看一下”之类的话，不要提到 agent 或转交。",
-      ),
+      ...answered.effects,
+    ],
+  };
+}
+
+function stepContextRead(
+  state: MuseCallState,
+  callId: string,
+  text: string,
+  now: number,
+): MuseCallStep {
+  const answered = answerCall(
+    { ...state, contextCalledAt: null, contextAnsweredFrom: state.contextCalledAt },
+    callId,
+    text,
+  );
+  return {
+    state: answered.state,
+    effects: [
+      {
+        kind: "log",
+        level: "info",
+        message: "Muse context answered",
+        data: {
+          chars: text.length,
+          text,
+          readMs: state.contextCalledAt === null ? null : now - state.contextCalledAt,
+        },
+      },
+      ...answered.effects,
+    ],
+  };
+}
+
+function stepDelegationDone(
+  state: MuseCallState,
+  event: Extract<MuseServerEvent, { type: "delegation.done" }>,
+): MuseCallStep {
+  const effects: MuseCallEffect[] = [
+    {
+      kind: "log",
+      level: "info",
+      message: "Muse delegation step done",
+      data: { status: event.status, outputText: event.outputText },
+    },
+  ];
+  // A step that called tools ends without output_text; continue it once its calls are answered.
+  const stepEnded = ["cancelled", "superseded", "failed"].includes(event.status);
+  if (state.step.calls.length === 0 || event.outputText !== null || stepEnded) {
+    return { state: { ...state, step: EMPTY_STEP }, effects };
+  }
+  const flushed = flushStep({ ...state, step: { ...state.step, ended: true } });
+  return { state: flushed.state, effects: [...effects, ...flushed.effects] };
+}
+
+function pendingCall(callId: string): DelegationStep["calls"][number] {
+  return { callId, output: null, sent: false };
+}
+
+function addCall(state: MuseCallState, callId: string): MuseCallState {
+  return { ...state, step: { ...state.step, calls: [...state.step.calls, pendingCall(callId)] } };
+}
+
+/** Record a call's output and send every output that is next in call order. */
+function answerCall(state: MuseCallState, callId: string, output: string): MuseCallStep {
+  if (!state.step.calls.some((call) => call.callId === callId)) {
+    return log(state, "warn", "Muse tool output for an unknown call", { callId });
+  }
+  const calls = state.step.calls.map((call) =>
+    call.callId === callId && call.output === null ? { ...call, output } : call,
+  );
+  return flushStep({ ...state, step: { ...state.step, calls } });
+}
+
+function flushStep(state: MuseCallState): MuseCallStep {
+  const effects: MuseCallEffect[] = [];
+  const calls = [...state.step.calls];
+  for (let index = 0; index < calls.length; index++) {
+    const call = calls[index];
+    if (call.sent) continue;
+    if (call.output === null) break;
+    effects.push(toolOutput(call.callId, call.output));
+    calls[index] = { ...call, sent: true };
+  }
+  if (state.step.ended && calls.every((call) => call.sent)) {
+    effects.push({ kind: "send", message: { type: "delegation.response.create" } });
+    return { state: { ...state, step: EMPTY_STEP }, effects };
+  }
+  return { state: { ...state, step: { ...state.step, calls } }, effects };
+}
+
+function parseContextDetail(rawArguments: string): MuseContextDetail {
+  try {
+    return asRecord(JSON.parse(rawArguments)).detail === "recent" ? "recent" : "status";
+  } catch {
+    return "status";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Silent sync: progress lines as developer items without `response.create`
+
+function stepAgentActivity(
+  state: MuseCallState,
+  line: string,
+  endsTurn: boolean,
+  now: number,
+): MuseCallStep {
+  // The end of a voice task is told by its result, which Muse speaks.
+  if (endsTurn && state.latestTaskId !== null) return { state, effects: [] };
+  if (state.sync.lines.at(-1) === line) return { state, effects: [] };
+  const sync = { ...state.sync, lines: [...state.sync.lines, line] };
+  const next = { ...state, sync };
+  if (sync.timerPending) return { state: next, effects: [] };
+  const dueIn = sync.lastSentAt === null ? 0 : sync.lastSentAt + SYNC_INTERVAL_MS - now;
+  if (dueIn <= 0) return flushSync(next, now);
+  return {
+    state: { ...next, sync: { ...sync, timerPending: true } },
+    effects: [{ kind: "schedule_sync", delayMs: dueIn }],
+  };
+}
+
+function flushSync(state: MuseCallState, now: number): MuseCallStep {
+  if (state.sync.lines.length === 0) return { state, effects: [] };
+  // Keep the newest lines that fit.
+  const kept: string[] = [];
+  let chars = 0;
+  for (const line of state.sync.lines.toReversed()) {
+    if (kept.length > 0 && chars + line.length > MAX_SYNC_CHARS) break;
+    kept.unshift(line);
+    chars += line.length + 1;
+  }
+  const text = `${SYNC_PREFIX}${kept.join("；")}`;
+  return {
+    state: {
+      ...state,
+      sync: { lines: [], lastSentAt: now, timerPending: state.sync.timerPending },
+    },
+    effects: [
+      { kind: "log", level: "info", message: "Muse context synced", data: { text } },
+      {
+        kind: "send",
+        message: {
+          type: "conversation.item.create",
+          item: {
+            type: "instruction",
+            role: "developer",
+            content: [{ type: "input_text", text }],
+          },
+        },
+      },
     ],
   };
 }

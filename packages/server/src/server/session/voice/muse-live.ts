@@ -12,11 +12,12 @@ import {
   initialMuseCallState,
   stepMuseCall,
   type AgentTaskResult,
-  type MuseBriefing,
   type MuseCallEffect,
   type MuseCallEvent,
   type MuseCallState,
+  type MuseContextDetail,
   type MuseHandshakeOptions,
+  type MusePreseededTurn,
   type MuseTranscriptEntry,
 } from "./muse-live-core.js";
 
@@ -53,9 +54,14 @@ export function resolveMuseLiveConfig(env: NodeJS.ProcessEnv): MuseLiveConfig | 
 export interface MuseLiveCallOptions {
   config: MuseLiveConfig;
   logger: pino.Logger;
-  briefing: MuseBriefing | null;
+  background: string | null;
+  preseededHistory: MusePreseededTurn[];
   emit: (message: SessionOutboundMessage) => void;
   runAgent: (text: string, signal: AbortSignal) => Promise<AgentTaskResult>;
+  /** Read-only answer for `read_context`. */
+  readContext: (detail: MuseContextDetail) => Promise<string>;
+  /** Progress lines from the agent while the call is open; returns the unsubscribe. */
+  watchAgent: (listener: (line: string, endsTurn: boolean) => void) => () => void;
   onTranscript: (entry: MuseTranscriptEntry) => void;
   onClosed: (reason: string) => void;
 }
@@ -65,6 +71,8 @@ export class MuseLiveCall {
   private state: MuseCallState;
   private readonly abort = new AbortController();
   private keepalive: ReturnType<typeof setInterval> | null = null;
+  private syncTimer: ReturnType<typeof setTimeout> | null = null;
+  private unwatchAgent: (() => void) | null = null;
   private lastInputAt = Date.now();
   private closed = false;
 
@@ -101,7 +109,8 @@ export class MuseLiveCall {
               voice: options.config.voice,
               delegationModel: options.config.delegationModel,
               endpointingDelayMs: options.config.endpointingDelayMs,
-              briefing: options.briefing,
+              background: options.background,
+              preseededHistory: options.preseededHistory,
             }),
           ),
         );
@@ -146,6 +155,8 @@ export class MuseLiveCall {
     this.closed = true;
     this.abort.abort();
     if (this.keepalive) clearInterval(this.keepalive);
+    if (this.syncTimer) clearTimeout(this.syncTimer);
+    this.unwatchAgent?.();
     this.socket.removeAllListeners();
     this.socket.on("error", () => undefined);
     if (this.socket.readyState === WebSocket.OPEN) this.socket.close(1000, "done");
@@ -169,6 +180,9 @@ export class MuseLiveCall {
       this.options.logger.warn({ err: error }, "Muse socket error");
       this.close("socket error");
     });
+    this.unwatchAgent = this.options.watchAgent((line, endsTurn) =>
+      this.dispatch({ kind: "agent_activity", line, endsTurn, now: Date.now() }),
+    );
     this.keepalive = setInterval(() => {
       if (Date.now() - this.lastInputAt < KEEPALIVE_IDLE_MS) return;
       this.dispatch({ kind: "input_audio", pcm: KEEPALIVE_SILENCE, sampleRate: INPUT_SAMPLE_RATE });
@@ -224,6 +238,23 @@ export class MuseLiveCall {
             }),
         );
         return;
+      case "read_context":
+        void this.options.readContext(effect.detail).then(
+          (text) => this.answerContext(effect.callId, text),
+          (error: unknown) =>
+            this.answerContext(
+              effect.callId,
+              `读取失败：${error instanceof Error ? error.message : String(error)}`,
+            ),
+        );
+        return;
+      case "schedule_sync":
+        if (this.syncTimer) clearTimeout(this.syncTimer);
+        this.syncTimer = setTimeout(() => {
+          this.syncTimer = null;
+          this.dispatch({ kind: "sync_due", now: Date.now() });
+        }, effect.delayMs);
+        return;
       case "transcript":
         this.options.onTranscript(effect.entry);
         return;
@@ -234,6 +265,10 @@ export class MuseLiveCall {
         );
         return;
     }
+  }
+
+  private answerContext(callId: string, text: string): void {
+    this.dispatch({ kind: "context_read", callId, text, now: Date.now() });
   }
 
   private finishTask(taskId: number, result: AgentTaskResult): void {

@@ -28,7 +28,13 @@ import type { LocalSpeechModelId } from "../../speech/providers/local/models.js"
 import { toResolver, type Resolvable } from "../../speech/provider-resolver.js";
 import type { SpeechReadinessSnapshot, SpeechReadinessState } from "../../speech/speech-runtime.js";
 import { MuseLiveCall, type MuseLiveConfig } from "./muse-live.js";
-import type { AgentTaskResult, MuseBriefing, MuseTranscriptEntry } from "./muse-live-core.js";
+import type { AgentTaskResult, MuseTranscriptEntry } from "./muse-live-core.js";
+import {
+  buildPreseededHistory,
+  formatBriefingBackground,
+  formatContextAnswer,
+  type AgentContextSnapshot,
+} from "./muse-context.js";
 
 const PCM_SAMPLE_RATE = 16000;
 const PCM_CHANNELS = 1;
@@ -171,7 +177,9 @@ export interface VoiceSessionOptions {
   /** When set, voice mode is a Muse realtime call that delegates to the agent. */
   museLive?: {
     config: MuseLiveConfig;
-    readBriefing(agentId: string): Promise<MuseBriefing>;
+    readContext(agentId: string): Promise<AgentContextSnapshot>;
+    /** Progress lines for the agent; returns the unsubscribe. */
+    watchAgent(agentId: string, listener: (line: string, endsTurn: boolean) => void): () => void;
     delegateToAgent(agentId: string, text: string, signal: AbortSignal): Promise<AgentTaskResult>;
     recordTranscript(agentId: string, entry: MuseTranscriptEntry): Promise<void>;
   };
@@ -595,14 +603,18 @@ export class VoiceSession {
     if (this.museCall && this.voiceModeAgentId === agentId) return;
     await this.disableVoiceModeForActiveAgent(true);
     await this.host.loadAgent(agentId);
-    const briefing = await museLive.readBriefing(agentId).catch((error: unknown) => {
-      this.sessionLogger.warn({ err: error, agentId }, "Failed to read Muse briefing");
+    const opening = await museLive.readContext(agentId).catch((error: unknown) => {
+      this.sessionLogger.warn({ err: error, agentId }, "Failed to read Muse context");
       return null;
     });
     const call = await MuseLiveCall.start({
       config: museLive.config,
       logger: this.sessionLogger.child({ component: "muse-live", agentId }),
-      briefing,
+      background: opening ? formatBriefingBackground(opening) : null,
+      preseededHistory: opening ? buildPreseededHistory(opening) : [],
+      readContext: async (detail) =>
+        formatContextAnswer(await museLive.readContext(agentId), detail),
+      watchAgent: (listener) => museLive.watchAgent(agentId, listener),
       emit: (msg) => this.emit(msg),
       runAgent: (text, signal) => museLive.delegateToAgent(agentId, text, signal),
       onTranscript: (entry) => {
