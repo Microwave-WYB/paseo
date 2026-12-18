@@ -148,7 +148,13 @@ export function buildMuseHandshake(options: MuseHandshakeOptions): Record<string
 // Server events
 
 export type MuseServerEvent =
-  | { type: "session.created" }
+  /** The settings in effect; an unknown voice ID silently becomes the default voice. */
+  | {
+      type: "session.created";
+      voice: string | null;
+      outputFormat: string | null;
+      outputRate: number | null;
+    }
   | { type: "error"; errorType: string; message: string; param: string | null }
   | { type: "speech_started" }
   | { type: "speech_stopped" }
@@ -162,6 +168,19 @@ export type MuseServerEvent =
   | { type: "delegation.done"; status: string; outputText: string | null }
   | { type: "ignored"; rawType: string };
 
+function decodeSessionCreated(
+  message: Record<string, unknown>,
+): Extract<MuseServerEvent, { type: "session.created" }> {
+  const output = asRecord(asRecord(asRecord(message.session).audio).output);
+  const format = asRecord(output.format);
+  return {
+    type: "session.created",
+    voice: str(output.voice) || null,
+    outputFormat: str(format.type) || null,
+    outputRate: typeof format.rate === "number" ? format.rate : null,
+  };
+}
+
 export function decodeMuseServerEvent(raw: string): MuseServerEvent {
   let parsed: unknown;
   try {
@@ -174,7 +193,7 @@ export function decodeMuseServerEvent(raw: string): MuseServerEvent {
   const message = asRecord(envelope.message);
   switch (rawType) {
     case "session.created":
-      return { type: "session.created" };
+      return decodeSessionCreated(message);
     case "error": {
       const error = asRecord(message.error);
       return {

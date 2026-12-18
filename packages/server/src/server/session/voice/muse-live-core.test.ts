@@ -132,6 +132,30 @@ describe("decodeMuseServerEvent", () => {
   });
 });
 
+describe("decodeMuseServerEvent session.created", () => {
+  it("reports the voice and output format in effect", () => {
+    expect(
+      decodeMuseServerEvent(
+        JSON.stringify({
+          type: "session.created",
+          message: {
+            type: "session.created",
+            session: {
+              id: "s1",
+              audio: { output: { voice: "jade", format: { type: "audio/pcm", rate: 24000 } } },
+            },
+          },
+        }),
+      ),
+    ).toEqual({
+      type: "session.created",
+      voice: "jade",
+      outputFormat: "audio/pcm",
+      outputRate: 24000,
+    });
+  });
+});
+
 describe("resamplePcm16", () => {
   it("turns 16 kHz into 24 kHz the same way whether the input is chunked or whole", () => {
     const samples = Array.from({ length: 1600 }, (_, index) =>

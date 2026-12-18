@@ -15,6 +15,7 @@ import {
   type MuseCallEffect,
   type MuseCallEvent,
   type MuseCallState,
+  type MuseServerEvent,
   type MuseContextDetail,
   type MuseHandshakeOptions,
   type MusePreseededTurn,
@@ -95,50 +96,61 @@ export class MuseLiveCall {
     const url = `${options.config.url}?session_id=${sessionTag}`;
     const socket = new WebSocket(url, { maxPayload: 64 * 1024 * 1024 });
     const startedAt = Date.now();
-    await new Promise<void>((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        socket.terminate();
-        reject(new Error("Muse handshake timed out"));
-      }, HANDSHAKE_TIMEOUT_MS);
-      const fail = (error: Error) => {
-        clearTimeout(timeout);
-        socket.removeAllListeners();
-        reject(error);
-      };
-      socket.once("open", () => {
-        socket.send(
-          JSON.stringify(
-            buildMuseHandshake({
-              apiKey,
-              voice: options.config.voice,
-              delegationModel: options.config.delegationModel,
-              endpointingDelayMs: options.config.endpointingDelayMs,
-              background: options.background,
-              preseededHistory: options.preseededHistory,
-            }),
-          ),
-        );
-      });
-      socket.once("message", (data) => {
-        const event = decodeMuseServerEvent(data.toString());
-        if (event.type === "session.created") {
+    const created = await new Promise<Extract<MuseServerEvent, { type: "session.created" }>>(
+      (resolve, reject) => {
+        const timeout = setTimeout(() => {
+          socket.terminate();
+          reject(new Error("Muse handshake timed out"));
+        }, HANDSHAKE_TIMEOUT_MS);
+        const fail = (error: Error) => {
           clearTimeout(timeout);
           socket.removeAllListeners();
-          resolve();
-          return;
-        }
-        const detail = event.type === "error" ? `${event.errorType}: ${event.message}` : event.type;
-        fail(new Error(`Muse handshake failed: ${detail}`));
-      });
-      socket.once("error", (error) => fail(error));
-      socket.once("close", (code, reason) =>
-        fail(new Error(`Muse closed during handshake (${code} ${reason.toString()})`)),
-      );
-    });
-    options.logger.info(
-      { sessionTag, voice: options.config.voice, elapsedMs: Date.now() - startedAt },
-      "Muse session created",
+          reject(error);
+        };
+        socket.once("open", () => {
+          socket.send(
+            JSON.stringify(
+              buildMuseHandshake({
+                apiKey,
+                voice: options.config.voice,
+                delegationModel: options.config.delegationModel,
+                endpointingDelayMs: options.config.endpointingDelayMs,
+                background: options.background,
+                preseededHistory: options.preseededHistory,
+              }),
+            ),
+          );
+        });
+        socket.once("message", (data) => {
+          const event = decodeMuseServerEvent(data.toString());
+          if (event.type === "session.created") {
+            clearTimeout(timeout);
+            socket.removeAllListeners();
+            resolve(event);
+            return;
+          }
+          const detail =
+            event.type === "error" ? `${event.errorType}: ${event.message}` : event.type;
+          fail(new Error(`Muse handshake failed: ${detail}`));
+        });
+        socket.once("error", (error) => fail(error));
+        socket.once("close", (code, reason) =>
+          fail(new Error(`Muse closed during handshake (${code} ${reason.toString()})`)),
+        );
+      },
     );
+    const settings = {
+      sessionTag,
+      requestedVoice: options.config.voice,
+      voice: created.voice,
+      outputFormat: created.outputFormat,
+      outputRate: created.outputRate,
+      elapsedMs: Date.now() - startedAt,
+    };
+    options.logger.info(settings, "Muse session created");
+    if (created.voice !== options.config.voice) {
+      options.logger.warn(settings, "Muse is not using the requested voice");
+    }
     const call = new MuseLiveCall(socket, options, sessionTag);
     call.attach();
     return call;
