@@ -27,6 +27,8 @@ import type { AgentSessionConfig } from "../../agent/agent-sdk-types.js";
 import type { LocalSpeechModelId } from "../../speech/providers/local/models.js";
 import { toResolver, type Resolvable } from "../../speech/provider-resolver.js";
 import type { SpeechReadinessSnapshot, SpeechReadinessState } from "../../speech/speech-runtime.js";
+import { MuseLiveCall, type MuseLiveConfig } from "./muse-live.js";
+import type { AgentTaskResult, MuseBriefing } from "./muse-live-core.js";
 
 const PCM_SAMPLE_RATE = 16000;
 const PCM_CHANNELS = 1;
@@ -166,6 +168,12 @@ export interface VoiceSessionOptions {
     sttLanguage?: string;
     getSpeechReadiness?: () => SpeechReadinessSnapshot;
   };
+  /** When set, voice mode is a Muse realtime call that delegates to the agent. */
+  museLive?: {
+    config: MuseLiveConfig;
+    readBriefing(agentId: string): Promise<MuseBriefing>;
+    delegateToAgent(agentId: string, text: string, signal: AbortSignal): Promise<AgentTaskResult>;
+  };
 }
 
 /**
@@ -224,6 +232,9 @@ export class VoiceSession {
   private voiceModeAgentId: string | null = null;
   private voiceModeBaseConfig: VoiceModeBaseConfig | null = null;
 
+  private readonly museLive: VoiceSessionOptions["museLive"];
+  private museCall: MuseLiveCall | null = null;
+
   constructor(options: VoiceSessionOptions) {
     const { host, logger, sessionId, sttLanguage, tts, stt, voice, voiceBridge, dictation } =
       options;
@@ -240,6 +251,7 @@ export class VoiceSession {
     this.registerVoiceCallerContext = voiceBridge?.registerVoiceCallerContext;
     this.unregisterVoiceCallerContext = voiceBridge?.unregisterVoiceCallerContext;
     this.getSpeechReadiness = dictation?.getSpeechReadiness;
+    this.museLive = options.museLive;
 
     this.ttsManager = new TTSManager(this.sessionId, this.sessionLogger, tts);
     this.sttManager = new STTManager(this.sessionId, this.sessionLogger, stt, {
@@ -372,6 +384,22 @@ export class VoiceSession {
         { enabled, requestedAgentId: agentId ?? null, requestId: requestId ?? null },
         "set_voice_mode started",
       );
+      if (enabled && this.museLive) {
+        await this.enableMuseLive(this.parseVoiceTargetAgentId(agentId ?? "", "set_voice_mode"));
+        if (requestId) {
+          this.emit({
+            type: "set_voice_mode_response",
+            payload: {
+              requestId,
+              enabled: true,
+              agentId: this.voiceModeAgentId,
+              accepted: true,
+              error: null,
+            },
+          });
+        }
+        return;
+      }
       if (enabled) {
         const unavailable = this.resolveVoiceFeatureUnavailableContext("voice_mode");
         if (unavailable) {
@@ -545,7 +573,53 @@ export class VoiceSession {
     }
   }
 
+  private async enableMuseLive(agentId: string): Promise<void> {
+    const museLive = this.museLive;
+    if (!museLive) throw new Error("Muse live voice is not configured");
+    if (this.museCall && this.voiceModeAgentId === agentId) return;
+    await this.disableVoiceModeForActiveAgent(true);
+    await this.host.loadAgent(agentId);
+    const briefing = await museLive.readBriefing(agentId).catch((error: unknown) => {
+      this.sessionLogger.warn({ err: error, agentId }, "Failed to read Muse briefing");
+      return null;
+    });
+    const call = await MuseLiveCall.start({
+      config: museLive.config,
+      logger: this.sessionLogger.child({ component: "muse-live", agentId }),
+      briefing,
+      emit: (msg) => this.emit(msg),
+      runAgent: (text, signal) => museLive.delegateToAgent(agentId, text, signal),
+      onClosed: (reason) => {
+        if (this.museCall !== call) return;
+        this.museCall = null;
+        this.emit({
+          type: "activity_log",
+          payload: {
+            id: uuidv4(),
+            timestamp: new Date(),
+            type: "system",
+            content: `Muse voice session ended: ${reason}`,
+          },
+        });
+      },
+    });
+    if (this.closed) {
+      call.close("voice source closed during start");
+      throw new Error("Voice source is closed");
+    }
+    this.museCall = call;
+    this.voiceModeAgentId = agentId;
+    this.isVoiceMode = true;
+  }
+
+  private closeMuseCall(reason: string): void {
+    const call = this.museCall;
+    this.museCall = null;
+    call?.close(reason);
+  }
+
   private async disableVoiceModeForActiveAgent(restoreAgentConfig: boolean): Promise<void> {
+    this.closeMuseCall("voice mode disabled");
     await this.stopVoiceTurnController();
 
     const agentId = this.voiceModeAgentId;
@@ -793,6 +867,12 @@ export class VoiceSession {
     }
 
     const chunkFormat = msg.format || "audio/wav";
+
+    if (this.isVoiceMode && this.museLive) {
+      // After Muse ends the call, audio is dropped until the app restarts voice mode.
+      this.museCall?.appendInput(msg.audio, chunkFormat);
+      return;
+    }
 
     if (this.isVoiceMode) {
       await this.forwardAudioChunkToVoiceTurn(msg, chunkFormat);
@@ -1376,6 +1456,7 @@ export class VoiceSession {
     if (this.closed) return;
     this.closed = true;
     this.abortController.abort();
+    this.closeMuseCall("voice source closed");
     this.clearSpeechInProgress("session closed", false);
     this.clearBufferTimeout();
     this.pendingAudioSegments = [];

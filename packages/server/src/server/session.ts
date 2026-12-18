@@ -249,6 +249,9 @@ import {
 import { wrapSpokenInput } from "./voice-config.js";
 import { ProjectIconReader, ProjectIconStore } from "../utils/project-custom-icon.js";
 import { VoiceSessions } from "./session/voice/index.js";
+import { resolveMuseLiveConfig } from "./session/voice/muse-live.js";
+import type { AgentTaskResult, MuseBriefing } from "./session/voice/muse-live-core.js";
+import { lastAssistantMessageText } from "./agent/assistant-message.js";
 import { CheckoutSession } from "./session/checkout/checkout-session.js";
 import { createWorkspaceGitObserverService } from "./session/workspace-git-observer/workspace-git-observer-service.js";
 import {
@@ -1744,6 +1747,7 @@ export class Session {
         voice,
         voiceBridge,
         dictation,
+        museLive: this.buildMuseLiveOptions(),
       },
       this.delivery,
       () => this.refreshObservationProducers(),
@@ -2304,6 +2308,51 @@ export class Session {
       return false;
     }
     return this.agentManager.hasInFlightRun(agentId);
+  }
+
+  private buildMuseLiveOptions() {
+    const config = resolveMuseLiveConfig(process.env);
+    if (!config) return undefined;
+    return {
+      config,
+      readBriefing: (agentId: string) => this.readMuseBriefing(agentId),
+      delegateToAgent: (agentId: string, text: string, signal: AbortSignal) =>
+        this.delegateVoiceRequest(agentId, text, signal),
+    };
+  }
+
+  private async readMuseBriefing(agentId: string): Promise<MuseBriefing> {
+    const stored = await this.agentStorage.get(agentId);
+    const page = await this.agentManager.fetchTimeline(agentId, { limit: 64, direction: "tail" });
+    const lastUser = page.rows.findLast((row) => row.item.type === "user_message")?.item;
+    let agentState: MuseBriefing["agentState"] = "idle";
+    if (this.agentManager.hasPendingPermissions(agentId)) agentState = "awaiting approval";
+    else if (this.hasActiveAgentRun(agentId)) agentState = "working";
+    return {
+      agentTitle: stored?.title ?? this.agentManager.getAgent(agentId)?.config.title ?? null,
+      agentState,
+      lastUserMessage: lastUser?.type === "user_message" ? lastUser.text : null,
+      lastAgentMessage: lastAssistantMessageText(page.rows),
+    };
+  }
+
+  /** Send a voice request as a normal message and wait for the agent to settle. */
+  private async delegateVoiceRequest(
+    agentId: string,
+    text: string,
+    signal: AbortSignal,
+  ): Promise<AgentTaskResult> {
+    const sent = await this.handleSendAgentMessage(agentId, text);
+    if (!sent.ok) return { status: "failed", error: sent.error };
+    const result = await this.agentManager.waitForAgentEvent(agentId, {
+      signal,
+      waitForActive: true,
+    });
+    if (result.permission) return { status: "awaiting_permission", lastMessage: result.lastMessage };
+    if (result.status === "error") {
+      return { status: "failed", error: result.lastMessage ?? "The agent run failed." };
+    }
+    return { status: "finished", lastMessage: result.lastMessage };
   }
 
   private handleAgentRunError(agentId: string, error: unknown, context: string): void {

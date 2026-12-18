@@ -48,6 +48,7 @@ import type { ProjectConfigStore } from "../utils/paseo-config-file.js";
 import { CreationService } from "./creation/index.js";
 import { MessageReceipts } from "./message-receipts/index.js";
 import { WebSocket, WebSocketServer } from "ws";
+import { resolveMuseLiveConfig } from "./session/voice/muse-live.js";
 import type { IncomingMessage, Server as HTTPServer } from "http";
 import { join } from "path";
 import { getCachedHostMachineKind } from "./host-machine-kind.js";
@@ -549,13 +550,16 @@ function buildServerCapabilities(params: {
           readiness,
         }),
       }),
-      voice: toServerCapabilityState({
-        state: readiness.realtimeVoice,
-        reason: resolveCapabilityReason({
-          state: readiness.realtimeVoice,
-          readiness,
-        }),
-      }),
+      voice: resolveMuseLiveConfig(process.env)
+        ? // Muse live voice needs no local speech models.
+          { enabled: true, reason: "" }
+        : toServerCapabilityState({
+            state: readiness.realtimeVoice,
+            reason: resolveCapabilityReason({
+              state: readiness.realtimeVoice,
+              readiness,
+            }),
+          }),
     },
   };
 }
